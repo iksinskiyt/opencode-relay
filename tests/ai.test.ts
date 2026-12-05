@@ -2,7 +2,15 @@ import { copyFile, mkdtemp, readFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
-import { type GenerateText, matchModel, ModelProcessor, processEnvelope, resolveModel, setModel } from "../src/ai.js"
+import {
+  type GenerateText,
+  matchModel,
+  ModelProcessor,
+  type ModelRef,
+  processEnvelope,
+  resolveModel,
+  setModel,
+} from "../src/ai.js"
 import { configSchema } from "../src/config.js"
 import type { Envelope } from "../src/envelope.js"
 
@@ -24,10 +32,15 @@ const envelope = (category: Envelope["category"]): Envelope => ({
 
 describe("ai processor", () => {
   it("returns the input untouched when aiProcessing is disabled", async () => {
-    const processor = new ModelProcessor(ai(false), available)
+    let listed = 0
+    const processor = new ModelProcessor(ai(false), async () => {
+      listed++
+      return available
+    })
     const input = envelope("passCompleted")
-    expect(processor.model).toBeNull()
     expect(await processEnvelope(processor, input)).toBe(input)
+    // AI off: the host's model list is never asked for
+    expect(listed).toBe(0)
   })
 
   it("falls back to raw text when the configured model is unavailable", async () => {
@@ -36,7 +49,7 @@ describe("ai processor", () => {
     expect(resolveModel(config, [{ providerID: "prov", id: "other" }])).toBeNull()
     expect(resolveModel(config, available)).toEqual({ providerID: "prov", id: "mod" })
 
-    const processor = new ModelProcessor(config, [])
+    const processor = new ModelProcessor(config, async () => [])
     const input = envelope("taskCompleted")
     expect(await processEnvelope(processor, input)).toBe(input)
   })
@@ -49,7 +62,7 @@ describe("ai processor", () => {
       return { text: "  renamed the router  " }
     }
 
-    const processor = new ModelProcessor(ai(true), available, generate)
+    const processor = new ModelProcessor(ai(true), async () => available, generate)
     const summarised = await processEnvelope(processor, envelope("passCompleted"))
 
     expect(summarised.text).toBe("summary: renamed the router\n\npass finished: renamed the router")
@@ -57,12 +70,46 @@ describe("ai processor", () => {
     expect(prompts[0]).toContain("renamed the router")
   })
 
+  it("sees a model the host reports later, instead of a list frozen at setup", async () => {
+    // the plugin loads in the background: the host's model list can be empty while it starts
+    let listed: readonly ModelRef[] = []
+    let calls = 0
+    const processor = new ModelProcessor(
+      ai(true),
+      async () => {
+        calls++
+        return listed
+      },
+      async () => ({ text: "summary" }),
+    )
+    const input = envelope("passCompleted")
+
+    // no model to summarise with yet: the raw text goes out
+    expect(await processEnvelope(processor, input)).toBe(input)
+
+    listed = available
+
+    expect((await processEnvelope(processor, input)).text).toBe(`summary: summary\n\n${input.text}`)
+    expect(calls).toBe(2)
+  })
+
+  it("keeps the last good model list when the host answers empty", async () => {
+    let listed: readonly ModelRef[] = available
+    const processor = new ModelProcessor(ai(true), async () => listed, async () => ({ text: "summary" }))
+    const input = envelope("passCompleted")
+
+    expect((await processEnvelope(processor, input)).text).toBe(`summary: summary\n\n${input.text}`)
+
+    // an empty answer must not throw the known models away
+    listed = []
+    expect((await processEnvelope(processor, input)).text).toBe(`summary: summary\n\n${input.text}`)
+  })
+
   it("picks up a model set through config.json without a restart", async () => {
     const path = join(await mkdtemp(join(tmpdir(), "relay-ai-")), "config.json")
     await copyFile(new URL("../examples/config.example.json", import.meta.url), path)
     const input = envelope("passCompleted")
-    const processor = new ModelProcessor(ai(false), available, async () => ({ text: "summary" }), path)
-    expect(processor.model).toBeNull()
+    const processor = new ModelProcessor(ai(false), async () => available, async () => ({ text: "summary" }), path)
     expect(await processEnvelope(processor, input)).toBe(input)
 
     await setModel(path, "prov", "mod")
@@ -71,13 +118,17 @@ describe("ai processor", () => {
   })
 
   it("keeps the raw text when the model call fails or returns nothing", async () => {
-    const broken = new ModelProcessor(ai(true), available, async () => {
-      throw new Error("provider down")
-    })
+    const broken = new ModelProcessor(
+      ai(true),
+      async () => available,
+      async () => {
+        throw new Error("provider down")
+      },
+    )
     const input = envelope("errors")
     expect((await processEnvelope(broken, input)).text).toBe(input.text)
 
-    const empty = new ModelProcessor(ai(true), available, async () => ({ text: "   " }))
+    const empty = new ModelProcessor(ai(true), async () => available, async () => ({ text: "   " }))
     expect((await processEnvelope(empty, input)).text).toBe(input.text)
   })
 

@@ -53,7 +53,7 @@ path updated, not deleted.
 | `src/router.ts` | transports, fan-out, retry queues, allowlist gate |
 | `src/interactions/` | inbound handling: `/relay`, prompt replies, forms, correlation store |
 | `src/providers/` | one file per transport, plus the Discord gateway |
-| `src/pairing.ts` | `/relay pair`, server discovery, link state |
+| `src/pairing.ts` | `/relay pair`, the host's form API, link state |
 | `tests/` | vitest suites, one per module; stubs instead of network |
 
 `AGENTS.md` holds the working agreements for automated agents; `docs/` holds the behaviour docs.

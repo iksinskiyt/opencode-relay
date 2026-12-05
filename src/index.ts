@@ -15,7 +15,7 @@ import { createCorrelationStore } from "./interactions/correlation.js"
 import { relayCommand } from "./interactions/inbound.js"
 import { identity, notifiable, reduce, sessionIDOf, dispatched, recentActivity, type RelayEvent } from "./notify.js"
 import { createOutbox, OUTBOX } from "./outbox.js"
-import { handlePairReply, type PairingDeps } from "./pairing.js"
+import { handlePairReply, type FormApi, type PairingDeps } from "./pairing.js"
 import { pluginRoot, resolvePaths, withinRoots } from "./paths.js"
 import { gatewayState } from "./providers/discord.js"
 import { closeHint } from "./providers/discord-gateway.js"
@@ -112,6 +112,18 @@ export default Plugin.define({
       (await ctx.model.list()).data.map(({ providerID, id }) => ({ providerID, id }))
 
     /**
+     * The host's form API (`ctx.session.form`): the only path to a session form. The plugin host
+     * owns the server connection, so the relay never speaks HTTP to it.
+     */
+    const forms: FormApi = {
+      // branded IDs (Session.ID, Form.ID) are compile-time only
+      create: async (input) => ctx.session.form.create(input as never),
+      get: async (input) => ctx.session.form.get(input as never),
+      reply: async (input) => ctx.session.form.reply(input as never),
+      cancel: async (input) => ctx.session.form.cancel(input as never),
+    }
+
+    /**
      * Registrations go out before any network work: the host's command.list does not wait for
      * plugin setup, so a command added after a slow transport or model call is missing from the
      * first list, and the TUI can cache that miss for the whole session.
@@ -145,6 +157,7 @@ export default Plugin.define({
       // the live socket is attached below: registration must not wait for it
       pairing: { dataDir },
       store,
+      forms,
       group: () => {
         const target = relay.transports.find((transport) => transport.name === "whatsapp")?.provider
         if (target === undefined) throw new Error("group layout needs the whatsapp transport")
@@ -177,6 +190,7 @@ export default Plugin.define({
       selected,
       sessions,
       models,
+      forms,
       // branded IDs (Session.ID, Permission.ID) are compile-time only
       replyPermission: (input) => ctx.permission.reply(input as never),
       prompt: async (input) => {
@@ -198,19 +212,25 @@ export default Plugin.define({
       )
     }
 
-    let available: ModelRef[] = []
-    try {
-      available = await models()
-    } catch (error) {
-      log.warn({ error }, "model list unavailable, AI processing falls back to raw text")
+    /**
+     * The model list is asked for when it is needed, not frozen at setup: the plugin loads in the
+     * background, so `ctx.model.list()` can answer empty while the host is still starting.
+     */
+    const listModels = async (): Promise<ModelRef[]> => {
+      try {
+        return await models()
+      } catch (error) {
+        log.warn({ error }, "model list unavailable, AI processing falls back to raw text")
+        return []
+      }
     }
     const processor = new ModelProcessor(
       config,
-      available,
+      listModels,
       (input) => ctx.experimental.generate.text(input),
       configPath,
     )
-    if (processor.model === null) log.info("AI processing off or model unavailable, relaying raw text")
+    if (!config.aiProcessing.enabled) log.info("AI processing off, relaying raw text")
 
     const whatsapp = relay.transports.find((transport) => transport.name === "whatsapp")?.provider
     const pairWhatsApp = whatsapp?.requestPairingCode?.bind(whatsapp)
@@ -435,6 +455,7 @@ export default Plugin.define({
                   store,
                   configPath,
                   pairing: pairingDeps(),
+                  forms,
                   notice: async (message) => {
                     await ctx.session.synthetic({ ...message, resume: false })
                   },

@@ -7,14 +7,23 @@ import { createCommand } from "../src/command.js"
 import type { InboundMessage } from "../src/envelope.js"
 import { createCorrelationStore, type PendingInput } from "../src/interactions/correlation.js"
 import { type Decision, type GroupResult, handleInbound, type InboundDeps } from "../src/interactions/inbound.js"
+import type { FormApi, FormFieldView } from "../src/pairing.js"
 import { getPreferences } from "../src/preferences.js"
 import { loadListing, loadSelection, saveListing, saveSelected } from "../src/selection.js"
-
-const SERVER = "http://127.0.0.1:4096"
 
 interface Call {
   readonly url: string
   readonly init: RequestInit
+}
+
+/** One call the host's form API received. */
+interface FormCall {
+  readonly method: "get" | "reply" | "cancel"
+  readonly input: {
+    readonly sessionID: string
+    readonly formID: string
+    readonly answer?: Readonly<Record<string, unknown>>
+  }
 }
 
 const message = (text: string, quotedID?: string): InboundMessage => ({
@@ -44,17 +53,43 @@ const configPath = async (): Promise<string> => {
   return path
 }
 
-const deps = async (fetchImpl: typeof fetch, path?: string): Promise<InboundDeps> => ({
+const deps = async (forms: FormApi, path?: string, fetchImpl?: typeof fetch): Promise<InboundDeps> => ({
   store: await createCorrelationStore(await mkdtemp(join(tmpdir(), "relay-store-"))),
   provider: "whatsapp",
   configPath: path ?? (await configPath()),
   selected: {},
   sessions: async () => [{ id: "ses_1", title: "first" }, { id: "ses_2" }],
-  serverURL: SERVER,
-  fetchImpl,
+  forms,
+  ...(fetchImpl === undefined ? {} : { fetchImpl }),
 })
 
-const recorder = (responses: Array<Response>) => {
+/**
+ * Stands in for `ctx.session.form`: the fields it reports, the calls it records and the error a
+ * reply may fail with (the host's client error carries the status in its cause).
+ */
+const formRecorder = (fields: readonly FormFieldView[] = [], replyError?: Error) => {
+  const calls: FormCall[] = []
+  const forms: FormApi = {
+    create: async () => {
+      throw new Error("the relay never creates a form from chat")
+    },
+    get: async (input) => {
+      calls.push({ method: "get", input })
+      return { fields }
+    },
+    reply: async (input) => {
+      calls.push({ method: "reply", input })
+      if (replyError !== undefined) throw replyError
+    },
+    cancel: async (input) => {
+      calls.push({ method: "cancel", input })
+    },
+  }
+  return { calls, forms }
+}
+
+/** A stub fetch for the Discord API calls the relay makes itself. */
+const fetchRecorder = (responses: Array<Response>) => {
   const calls: Call[] = []
   const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
     calls.push({ url: String(url), init: init ?? {} })
@@ -87,62 +122,63 @@ const recorder3 = () => {
 
 describe("handleInbound", () => {
   it("answers a single-field form and resolves the prompt", async () => {
-    const { calls, fetchImpl } = recorder([
-      new Response(JSON.stringify({ fields: [{ key: "answer", type: "string" }] }), { status: 200 }),
-      new Response(null, { status: 204 }),
-    ])
-    const d = await deps(fetchImpl)
+    const { calls, forms } = formRecorder([{ key: "answer", type: "string" }])
+    const d = await deps(forms)
     await d.store.add(prompt())
 
     const reply = await handleInbound(message("yes please"), d)
 
-    expect(calls[0]?.url).toBe(`${SERVER}/api/session/ses_1/form/frm_1`)
-    expect(calls[1]?.url).toBe(`${SERVER}/api/session/ses_1/form/frm_1/reply`)
-    expect(calls[1]?.init.method).toBe("POST")
-    expect(JSON.parse(String(calls[1]?.init.body))).toEqual({ answer: { answer: "yes please" } })
+    expect(calls[0]?.method).toBe("get")
+    expect(calls[0]?.input).toEqual({ sessionID: "ses_1", formID: "frm_1" })
+    expect(calls[1]?.method).toBe("reply")
+    expect(calls[1]?.input).toEqual({
+      sessionID: "ses_1",
+      formID: "frm_1",
+      answer: { answer: "yes please" },
+    })
     expect(reply).toContain("answered")
     expect(d.store.resolve("whatsapp", "me@s.whatsapp.net", "me@s.whatsapp.net")).toBeUndefined()
   })
 
+  it("answers a form over the host's API, not over HTTP", async () => {
+    const { calls: fetches, fetchImpl } = fetchRecorder([])
+    const { forms } = formRecorder([{ key: "answer", type: "string" }])
+    const d = await deps(forms, undefined, fetchImpl)
+    await d.store.add(prompt())
+
+    await handleInbound(message("yes please"), d)
+
+    // the plugin host owns the server connection: the relay speaks no HTTP to it
+    expect(fetches).toHaveLength(0)
+  })
+
   it("answers a multi-field form from one numbered line per field", async () => {
-    const { calls, fetchImpl } = recorder([
-      new Response(
-        JSON.stringify({
-          fields: [
-            { key: "branch", type: "string", required: true },
-            { key: "note", type: "string" },
-          ],
-        }),
-        { status: 200 },
-      ),
-      new Response(null, { status: 204 }),
+    const { calls, forms } = formRecorder([
+      { key: "branch", type: "string", required: true },
+      { key: "note", type: "string" },
     ])
-    const d = await deps(fetchImpl)
+    const d = await deps(forms)
     await d.store.add(prompt())
 
     const reply = await handleInbound(message("1: main\n2: ship it"), d)
 
     expect(calls).toHaveLength(2)
-    expect(calls[1]?.url).toBe(`${SERVER}/api/session/ses_1/form/frm_1/reply`)
-    expect(JSON.parse(String(calls[1]?.init.body))).toEqual({ answer: { branch: "main", note: "ship it" } })
+    expect(calls[1]?.input.answer).toEqual({ branch: "main", note: "ship it" })
     expect(reply).toContain("answered (branch, note)")
     expect(d.store.get("msg-1")?.status).toBe("resolved")
   })
 
   it("accepts field keys instead of numbers", async () => {
-    const { calls, fetchImpl } = recorder([
-      new Response(
-        JSON.stringify({ fields: [{ key: "branch", type: "string" }, { key: "note", type: "string" }] }),
-        { status: 200 },
-      ),
-      new Response(null, { status: 204 }),
+    const { calls, forms } = formRecorder([
+      { key: "branch", type: "string" },
+      { key: "note", type: "string" },
     ])
-    const d = await deps(fetchImpl)
+    const d = await deps(forms)
     await d.store.add(prompt())
 
     await handleInbound(message("branch: dev\nnote: tonight"), d)
 
-    expect(JSON.parse(String(calls[1]?.init.body))).toEqual({ answer: { branch: "dev", note: "tonight" } })
+    expect(calls[1]?.input.answer).toEqual({ branch: "dev", note: "tonight" })
   })
 
   it("answers a select by option letter, label or value, in the form's order", async () => {
@@ -163,62 +199,43 @@ describe("handleInbound", () => {
       ["feature", "feature"],
       ["2", "feature"],
     ] as const) {
-      const { calls, fetchImpl } = recorder([
-        new Response(JSON.stringify({ fields }), { status: 200 }),
-        new Response(null, { status: 204 }),
-      ])
-      const d = await deps(fetchImpl)
+      const { calls, forms } = formRecorder(fields)
+      const d = await deps(forms)
       await d.store.add(prompt())
 
       await handleInbound(message(answer), d)
 
-      expect(JSON.parse(String(calls[1]?.init.body))).toEqual({ answer: { branch: expected } })
+      expect(calls[1]?.input.answer).toEqual({ branch: expected })
     }
   })
 
   it("coerces boolean, number and multiselect values to the form's types", async () => {
-    const { calls, fetchImpl } = recorder([
-      new Response(
-        JSON.stringify({
-          fields: [
-            { key: "confirm", type: "boolean" },
-            { key: "count", type: "integer" },
-            { key: "tags", type: "multiselect", options: [{ value: "a", label: "A" }, { value: "b", label: "B" }] },
-          ],
-        }),
-        { status: 200 },
-      ),
-      new Response(null, { status: 204 }),
+    const { calls, forms } = formRecorder([
+      { key: "confirm", type: "boolean" },
+      { key: "count", type: "integer" },
+      { key: "tags", type: "multiselect", options: [{ value: "a", label: "A" }, { value: "b", label: "B" }] },
     ])
-    const d = await deps(fetchImpl)
+    const d = await deps(forms)
     await d.store.add(prompt())
 
     await handleInbound(message("1: yes\n2: 3\n3: a, b"), d)
 
-    expect(JSON.parse(String(calls[1]?.init.body))).toEqual({
-      answer: { confirm: true, count: 3, tags: ["a", "b"] },
-    })
+    expect(calls[1]?.input.answer).toEqual({ confirm: true, count: 3, tags: ["a", "b"] })
   })
 
   it("asks for the missing fields instead of guessing, and keeps the form pending", async () => {
-    const { calls, fetchImpl } = recorder([
-      new Response(
-        JSON.stringify({
-          fields: [
-            { key: "first", type: "string", required: true },
-            { key: "second", type: "string", required: true },
-          ],
-        }),
-        { status: 200 },
-      ),
+    const { calls, forms } = formRecorder([
+      { key: "first", type: "string", required: true },
+      { key: "second", type: "string", required: true },
     ])
-    const d = await deps(fetchImpl)
+    const d = await deps(forms)
     await d.store.add(prompt())
 
     const reply = (await handleInbound(message("1: only one"), d)) ?? ""
 
     expect(reply).toContain("one line per field")
     expect(reply).toContain("2. second")
+    // only the fields were read: nothing was submitted
     expect(calls).toHaveLength(1)
     expect(d.store.get("msg-1")?.status).toBe("pending")
   })
@@ -228,12 +245,8 @@ describe("handleInbound", () => {
       { key: "branch", type: "string", required: true, title: "Branch", options: [{ value: "release", label: "Release" }] },
       { key: "note", type: "string", required: true, title: "Note" },
     ]
-    const { calls, fetchImpl } = recorder([
-      new Response(JSON.stringify({ fields }), { status: 200 }),
-      new Response(JSON.stringify({ fields }), { status: 200 }),
-      new Response(null, { status: 204 }),
-    ])
-    const d = await deps(fetchImpl)
+    const { calls, forms } = formRecorder(fields)
+    const d = await deps(forms)
     await d.store.add(prompt())
 
     // a button click is just "key: value"; the form needs a second field, so nothing is submitted
@@ -247,20 +260,20 @@ describe("handleInbound", () => {
 
     const second = (await handleInbound(message("note: ship it"), d)) ?? ""
 
-    expect(JSON.parse(String(calls[2]?.init.body))).toEqual({ answer: { branch: "release", note: "ship it" } })
+    expect(calls[2]?.input.answer).toEqual({ branch: "release", note: "ship it" })
     expect(second).toContain("answered (branch, note)")
     expect(d.store.get("msg-1")?.status).toBe("resolved")
   })
 
-  it("cancels a form through the cancel endpoint", async () => {
-    const { calls, fetchImpl } = recorder([new Response(null, { status: 204 })])
-    const d = await deps(fetchImpl)
+  it("cancels a form through the host's cancel call", async () => {
+    const { calls, forms } = formRecorder()
+    const d = await deps(forms)
     await d.store.add(prompt())
 
     const reply = await handleInbound(message("cancel"), d)
 
-    expect(calls[0]?.url).toBe(`${SERVER}/api/session/ses_1/form/frm_1`)
-    expect(calls[0]?.init.method).toBe("DELETE")
+    expect(calls[0]?.method).toBe("cancel")
+    expect(calls[0]?.input).toEqual({ sessionID: "ses_1", formID: "frm_1" })
     expect(reply).toContain("cancelled")
     expect(d.store.get("msg-1")?.status).toBe("resolved")
   })
@@ -270,29 +283,23 @@ describe("handleInbound", () => {
       { key: "first", type: "string", required: true },
       { key: "second", type: "string", required: true },
     ]
-    const { calls, fetchImpl } = recorder([
-      new Response(JSON.stringify({ fields }), { status: 200 }),
-      new Response(null, { status: 204 }),
-    ])
-    const d = await deps(fetchImpl)
+    const { calls, forms } = formRecorder(fields)
+    const d = await deps(forms)
     await d.store.add(prompt())
 
     await handleInbound(message("1: only one"), d)
     const reply = (await handleInbound(message("cancel"), d)) ?? ""
 
     expect(reply).toContain("cancelled")
-    expect(calls[1]?.init.method).toBe("DELETE")
-    // no /reply call ever happened: a cancelled form submits nothing
-    expect(calls.some((call) => call.url.endsWith("/reply"))).toBe(false)
+    expect(calls[1]?.method).toBe("cancel")
+    // no reply call ever happened: a cancelled form submits nothing
+    expect(calls.some((call) => call.method === "reply")).toBe(false)
     expect(d.store.get("msg-1")?.status).toBe("resolved")
   })
 
   it("reports a rejected answer and keeps the form pending for another try", async () => {
-    const { fetchImpl } = recorder([
-      new Response(JSON.stringify({ fields: [{ key: "answer", type: "string" }] }), { status: 200 }),
-      new Response(JSON.stringify({ message: "invalid answer" }), { status: 400 }),
-    ])
-    const d = await deps(fetchImpl)
+    const { forms } = formRecorder([{ key: "answer", type: "string" }], new Error("UnexpectedStatus: 400"))
+    const d = await deps(forms)
     await d.store.add(prompt())
 
     const reply = await handleInbound(message("nope"), d)
@@ -305,9 +312,9 @@ describe("handleInbound", () => {
   it("calls an expired prompt expired instead of forwarding the answer as a prompt", async () => {
     let clock = 1_000
     const store = await createCorrelationStore(await mkdtemp(join(tmpdir(), "relay-store-")), () => clock)
-    const { fetchImpl } = recorder([])
+    const { forms } = formRecorder()
     const host = recorder3()
-    const d = { ...(await deps(fetchImpl)), store, prompt: host.prompt }
+    const d = { ...(await deps(forms)), store, prompt: host.prompt }
     await store.add(prompt(), 500)
     clock += 600
 
@@ -319,25 +326,26 @@ describe("handleInbound", () => {
   })
 
   it("answers the form a quoted reply points at, not the newest one", async () => {
-    const { calls, fetchImpl } = recorder([
-      new Response(JSON.stringify({ fields: [{ key: "answer", type: "string" }] }), { status: 200 }),
-      new Response(null, { status: 204 }),
-    ])
-    const d = await deps(fetchImpl)
+    const { calls, forms } = formRecorder([{ key: "answer", type: "string" }])
+    const d = await deps(forms)
     await d.store.add(prompt())
     await d.store.add(prompt({ messageID: "msg-2", formID: "frm_2" }))
 
     await handleInbound(message("the first one", "msg-1"), d)
 
-    expect(calls[1]?.url).toBe(`${SERVER}/api/session/ses_1/form/frm_1/reply`)
+    expect(calls[1]?.input).toEqual({
+      sessionID: "ses_1",
+      formID: "frm_1",
+      answer: { answer: "the first one" },
+    })
     expect(d.store.get("msg-1")?.status).toBe("resolved")
     expect(d.store.get("msg-2")?.status).toBe("pending")
   })
 
   it("does not forward an answer that quotes an already settled prompt", async () => {
-    const { fetchImpl } = recorder([])
+    const { forms } = formRecorder()
     const host = recorder3()
-    const d = { ...(await deps(fetchImpl)), prompt: host.prompt }
+    const d = { ...(await deps(forms)), prompt: host.prompt }
     await d.store.add(prompt())
     await d.store.complete("msg-1")
 
@@ -348,9 +356,9 @@ describe("handleInbound", () => {
   })
 
   it("answers a permission through the plugin host", async () => {
-    const { fetchImpl } = recorder([])
+    const { forms } = formRecorder()
     const host = recorder2()
-    const d = { ...(await deps(fetchImpl)), replyPermission: host.replyPermission }
+    const d = { ...(await deps(forms)), replyPermission: host.replyPermission }
     await d.store.add(prompt({ type: "permission", formID: undefined, permissionID: "per_1" }))
 
     await handleInbound(message("no"), d)
@@ -360,11 +368,11 @@ describe("handleInbound", () => {
   })
 
   it("settles every mirrored prompt of a permission, so the next message forwards again", async () => {
-    const { fetchImpl } = recorder([])
+    const { forms } = formRecorder()
     const host = recorder2()
     const chat = recorder3()
     const d = {
-      ...(await deps(fetchImpl)),
+      ...(await deps(forms)),
       sessions: async () => [{ id: "ses_1", title: "first" }],
       replyPermission: host.replyPermission,
       prompt: chat.prompt,
@@ -384,9 +392,9 @@ describe("handleInbound", () => {
   })
 
   it("treats an unclear permission answer as a reject", async () => {
-    const { fetchImpl } = recorder([])
+    const { forms } = formRecorder()
     const host = recorder2()
-    const d = { ...(await deps(fetchImpl)), replyPermission: host.replyPermission }
+    const d = { ...(await deps(forms)), replyPermission: host.replyPermission }
     await d.store.add(prompt({ type: "permission", formID: undefined, permissionID: "per_1" }))
 
     await handleInbound(message("banana"), d)
@@ -395,9 +403,9 @@ describe("handleInbound", () => {
   })
 
   it("uses the selected session when the prompt has none", async () => {
-    const { fetchImpl } = recorder([])
+    const { forms } = formRecorder()
     const host = recorder2()
-    const d = { ...(await deps(fetchImpl)), replyPermission: host.replyPermission }
+    const d = { ...(await deps(forms)), replyPermission: host.replyPermission }
     d.selected.sessionID = "ses_9"
     await d.store.add(prompt({ sessionID: "", type: "permission", formID: undefined, permissionID: "per_1" }))
 
@@ -407,22 +415,22 @@ describe("handleInbound", () => {
   })
 
   it("says what to do when a permission reply has no host or session", async () => {
-    const { fetchImpl } = recorder([])
-    const d = await deps(fetchImpl)
+    const { forms } = formRecorder()
+    const d = await deps(forms)
     await d.store.add(prompt({ type: "permission", formID: undefined, permissionID: "per_1" }))
     expect(await handleInbound(message("yes"), d)).toContain("plugin host")
 
     const host = recorder2()
-    const withHost = { ...(await deps(fetchImpl)), replyPermission: host.replyPermission }
+    const withHost = { ...(await deps(forms)), replyPermission: host.replyPermission }
     await withHost.store.add(prompt({ sessionID: "", type: "permission", formID: undefined, permissionID: "per_2" }))
     expect(await handleInbound(message("yes"), withHost)).toContain("sessionID")
   })
 
   it("forwards a plain message to the only active session", async () => {
-    const { calls, fetchImpl } = recorder([])
+    const { calls, forms } = formRecorder()
     const host = recorder3()
     const d = {
-      ...(await deps(fetchImpl)),
+      ...(await deps(forms)),
       sessions: async () => [{ id: "ses_1", title: "first" }],
       prompt: host.prompt,
     }
@@ -434,9 +442,9 @@ describe("handleInbound", () => {
 
   it("remembers a forwarded prompt as the auto-selected session", async () => {
     const path = await configPath()
-    const { fetchImpl } = recorder([])
+    const { forms } = formRecorder()
     const host = recorder3()
-    const d = { ...(await deps(fetchImpl, path)), prompt: host.prompt }
+    const d = { ...(await deps(forms, path)), prompt: host.prompt }
     d.selected.sessionID = "ses_2"
 
     expect(await handleInbound(message("hello from the phone"), d)).toContain("sent to")
@@ -447,9 +455,9 @@ describe("handleInbound", () => {
 
   it("forwards a quoted reply to the session the notification came from and retargets selection", async () => {
     const path = await configPath()
-    const { fetchImpl } = recorder([])
+    const { forms } = formRecorder()
     const host = recorder3()
-    const d = { ...(await deps(fetchImpl, path)), prompt: host.prompt }
+    const d = { ...(await deps(forms, path)), prompt: host.prompt }
     await d.store.recordNotification("whatsapp", "wam-1", "ses_2")
 
     const reply = await handleInbound(message("run the tests", "wam-1"), d)
@@ -460,9 +468,9 @@ describe("handleInbound", () => {
   })
 
   it("falls back to the ordinary target when the quoted notification's session is gone", async () => {
-    const { fetchImpl } = recorder([])
+    const { forms } = formRecorder()
     const host = recorder3()
-    const d = { ...(await deps(fetchImpl)), prompt: host.prompt }
+    const d = { ...(await deps(forms)), prompt: host.prompt }
     d.sessions = async () => [{ id: "ses_1", title: "first" }]
     await d.store.recordNotification("whatsapp", "wam-2", "ses_gone")
 
@@ -473,9 +481,9 @@ describe("handleInbound", () => {
   })
 
   it("sends to the selected session even when several are active", async () => {
-    const { fetchImpl } = recorder([])
+    const { forms } = formRecorder()
     const host = recorder3()
-    const d = { ...(await deps(fetchImpl)), prompt: host.prompt }
+    const d = { ...(await deps(forms)), prompt: host.prompt }
     d.selected.sessionID = "ses_2"
 
     expect(await handleInbound(message("try again"), d)).toBe("🤖 Relay · *ses_2*\nsent to 'ses_2'")
@@ -483,9 +491,9 @@ describe("handleInbound", () => {
   })
 
   it("asks which session when more than one is active and none is selected", async () => {
-    const { fetchImpl } = recorder([])
+    const { forms } = formRecorder()
     const host = recorder3()
-    const d = { ...(await deps(fetchImpl)), prompt: host.prompt }
+    const d = { ...(await deps(forms)), prompt: host.prompt }
 
     const reply = await handleInbound(message("hello?"), d)
 
@@ -495,9 +503,9 @@ describe("handleInbound", () => {
   })
 
   it("never forwards into a session the host does not list (archived or gone)", async () => {
-    const { fetchImpl } = recorder([])
+    const { forms } = formRecorder()
     const host = recorder3()
-    const d = { ...(await deps(fetchImpl)), prompt: host.prompt }
+    const d = { ...(await deps(forms)), prompt: host.prompt }
     d.selected.sessionID = "ses_gone"
 
     expect(await handleInbound(message("still there?"), d)).toContain("/relay select")
@@ -505,19 +513,19 @@ describe("handleInbound", () => {
   })
 
   it("sends nothing when there is no active session", async () => {
-    const { fetchImpl } = recorder([])
+    const { forms } = formRecorder()
     const host = recorder3()
-    const d = { ...(await deps(fetchImpl)), sessions: async () => [], prompt: host.prompt }
+    const d = { ...(await deps(forms)), sessions: async () => [], prompt: host.prompt }
 
     expect(await handleInbound(message("anyone?"), d)).toContain("no active session")
     expect(host.calls).toEqual([])
   })
 
   it("caps a pasted prompt so one message cannot become a huge model request", async () => {
-    const { fetchImpl } = recorder([])
+    const { forms } = formRecorder()
     const host = recorder3()
     const d = {
-      ...(await deps(fetchImpl)),
+      ...(await deps(forms)),
       sessions: async () => [{ id: "ses_1", title: "first" }],
       prompt: host.prompt,
     }
@@ -528,8 +536,8 @@ describe("handleInbound", () => {
   })
 
   it("creates the relay group once and reports a creation failure", async () => {
-    const { fetchImpl } = recorder([])
-    const d = await deps(fetchImpl)
+    const { forms } = formRecorder()
+    const d = await deps(forms)
 
     expect(await handleInbound(message("/relay group"), d)).toBe("🤖 Relay\ngroup layout needs the whatsapp transport")
 
@@ -556,8 +564,8 @@ describe("handleInbound", () => {
   })
 
   it("lists sessions from the plugin host", async () => {
-    const { calls, fetchImpl } = recorder([])
-    const d = await deps(fetchImpl)
+    const { calls, forms } = formRecorder()
+    const d = await deps(forms)
 
     const reply = await handleInbound(message("/relay sessions"), d)
 
@@ -567,8 +575,8 @@ describe("handleInbound", () => {
   })
 
   it("answers /relay help with every subcommand and the current values", async () => {
-    const { fetchImpl } = recorder([])
-    const d = await deps(fetchImpl)
+    const { forms } = formRecorder()
+    const d = await deps(forms)
 
     const reply = (await handleInbound(message("/relay help"), d)) ?? ""
 
@@ -579,20 +587,24 @@ describe("handleInbound", () => {
   })
 
   it("answers an unknown subcommand with usage instead of silence", async () => {
-    const { fetchImpl } = recorder([])
-    const d = await deps(fetchImpl)
+    const { forms } = formRecorder()
+    const d = await deps(forms)
 
     expect(await handleInbound(message("/relay nonsense"), d)).toContain("commands: /relay status")
     expect(await handleInbound(message("/relay"), d)).toContain("commands: /relay status")
   })
 
   it("builds the bot install URL from the token's own app id and never echoes the token", async () => {
-    const { calls, fetchImpl } = recorder([new Response(JSON.stringify({ id: "app_1" }), { status: 200 })])
-    const d = { ...(await deps(fetchImpl)), pairing: { env: { DISCORD_BOT_TOKEN: "tok-secret" } } }
+    const { calls: fetches, fetchImpl } = fetchRecorder([new Response(JSON.stringify({ id: "app_1" }), { status: 200 })])
+    const { forms } = formRecorder()
+    const d = {
+      ...(await deps(forms, undefined, fetchImpl)),
+      pairing: { env: { DISCORD_BOT_TOKEN: "tok-secret" } },
+    }
 
     const reply = (await handleInbound(message("/relay invite discord"), d)) ?? ""
 
-    expect(calls[0]?.url).toBe("https://discord.com/api/v10/users/@me")
+    expect(fetches[0]?.url).toBe("https://discord.com/api/v10/users/@me")
     expect(reply).toContain(
       "https://discord.com/oauth2/authorize?client_id=app_1&permissions=101376&scope=bot+applications.commands",
     )
@@ -601,34 +613,35 @@ describe("handleInbound", () => {
   })
 
   it("fails the invite cleanly when the token is missing or rejected", async () => {
-    const { fetchImpl } = recorder([new Response("401: Unauthorized", { status: 401 })])
-    const missing = { ...(await deps(fetchImpl)), pairing: { env: {} } }
+    const { fetchImpl } = fetchRecorder([new Response("401: Unauthorized", { status: 401 })])
+    const { forms } = formRecorder()
+    const missing = { ...(await deps(forms, undefined, fetchImpl)), pairing: { env: {} } }
     expect(await handleInbound(message("/relay invite"), missing)).toContain("DISCORD_BOT_TOKEN")
 
-    const rejected = { ...(await deps(fetchImpl)), pairing: { env: { DISCORD_BOT_TOKEN: "bad" } } }
+    const rejected = { ...(await deps(forms, undefined, fetchImpl)), pairing: { env: { DISCORD_BOT_TOKEN: "bad" } } }
     expect(await handleInbound(message("/relay invite"), rejected)).toContain("rejected (401)")
 
     expect(await handleInbound(message("/relay invite whatsapp"), missing)).toContain("usage: /relay invite [discord]")
   })
 
   it("answers a failing command on the transport path instead of going silent", async () => {
-    const { fetchImpl } = recorder([])
-    const d = await deps(fetchImpl, join(tmpdir(), "relay-inbound-missing", "config.json"))
+    const { forms } = formRecorder()
+    const d = await deps(forms, join(tmpdir(), "relay-inbound-missing", "config.json"))
 
     expect(await handleInbound(message("/relay help"), d)).toContain("relay: ")
   })
 
   it("remembers the selected session", async () => {
-    const { fetchImpl } = recorder([])
-    const d = await deps(fetchImpl)
+    const { forms } = formRecorder()
+    const d = await deps(forms)
 
     expect(await handleInbound(message("/relay select ses_2"), d)).toBe("🤖 Relay · *ses_2*\nselected ses_2")
     expect(d.selected.sessionID).toBe("ses_2")
   })
 
   it("numbers the session list and resolves the number against the last listing", async () => {
-    const { fetchImpl } = recorder([])
-    const d = { ...(await deps(fetchImpl)), sessions: async () => [{ id: "ses_1", title: "first" }, { id: "ses_2", title: "second" }] }
+    const { forms } = formRecorder()
+    const d = { ...(await deps(forms)), sessions: async () => [{ id: "ses_1", title: "first" }, { id: "ses_2", title: "second" }] }
 
     expect(await handleInbound(message("/relay sessions"), d)).toContain("1. ses_1 — first\n2. ses_2 — second")
     expect(await handleInbound(message("/relay select 2"), d)).toContain("selected ses_2 — second")
@@ -637,8 +650,8 @@ describe("handleInbound", () => {
 
   it("resolves a number against a stale listing from the other host", async () => {
     const path = await configPath()
-    const { fetchImpl } = recorder([])
-    const d = await deps(fetchImpl, path)
+    const { forms } = formRecorder()
+    const d = await deps(forms, path)
     // the other host printed three sessions; this host now lists two
     await saveListing(path, [{ id: "ses_a", title: "a" }, { id: "ses_b" }, { id: "ses_c" }])
 
@@ -648,8 +661,8 @@ describe("handleInbound", () => {
 
   it("answers an out-of-range number with usage and a fresh list, which re-anchors the numbers", async () => {
     const path = await configPath()
-    const { fetchImpl } = recorder([])
-    const d = await deps(fetchImpl, path)
+    const { forms } = formRecorder()
+    const d = await deps(forms, path)
     await saveListing(path, [{ id: "ses_a" }])
 
     const reply = (await handleInbound(message("/relay select 9"), d)) ?? ""
@@ -660,10 +673,10 @@ describe("handleInbound", () => {
 
   it("forwards to a selection made in the other host (TUI command, phone inbound)", async () => {
     const path = await configPath()
-    const { fetchImpl } = recorder([])
+    const { forms } = formRecorder()
     const host = recorder3()
     const sessions = async () => [{ id: "ses_1", title: "first" }, { id: "ses_2", title: "second" }]
-    const d = { ...(await deps(fetchImpl, path)), sessions, prompt: host.prompt }
+    const d = { ...(await deps(forms, path)), sessions, prompt: host.prompt }
     const command = createCommand({
       configPath: path,
       provider: "whatsapp",
@@ -682,9 +695,9 @@ describe("handleInbound", () => {
 
   it("falls back to the list when the persisted selection is gone", async () => {
     const path = await configPath()
-    const { fetchImpl } = recorder([])
+    const { forms } = formRecorder()
     const host = recorder3()
-    const d = { ...(await deps(fetchImpl, path)), prompt: host.prompt }
+    const d = { ...(await deps(forms, path)), prompt: host.prompt }
     await saveSelected(path, "ses_archived")
 
     const reply = (await handleInbound(message("still there?"), d)) ?? ""
@@ -695,8 +708,8 @@ describe("handleInbound", () => {
 
   it("toggles a notification category in config.json", async () => {
     const path = await configPath()
-    const { fetchImpl } = recorder([])
-    const d = await deps(fetchImpl, path)
+    const { forms } = formRecorder()
+    const d = await deps(forms, path)
 
     expect(await handleInbound(message("/relay notifications errors off"), d)).toContain("errors: off")
 
@@ -707,8 +720,8 @@ describe("handleInbound", () => {
 
   it("shows and sets the notification mode", async () => {
     const path = await configPath()
-    const { fetchImpl } = recorder([])
-    const d = await deps(fetchImpl, path)
+    const { forms } = formRecorder()
+    const d = await deps(forms, path)
 
     const shown = await handleInbound(message("/relay notifications"), d)
     expect(shown).toContain("mode: batch")
@@ -719,8 +732,8 @@ describe("handleInbound", () => {
 
   it("sets the notification preset", async () => {
     const path = await configPath()
-    const { fetchImpl } = recorder([])
-    const d = await deps(fetchImpl, path)
+    const { forms } = formRecorder()
+    const d = await deps(forms, path)
 
     expect(await handleInbound(message("/relay notifications preset important"), d)).toContain("preset: important")
     expect((await getPreferences(path)).preset).toBe("important")
@@ -729,14 +742,13 @@ describe("handleInbound", () => {
 })
 
 describe("answers, free text and dead forms", () => {
-  const detail = (fields: unknown[]): Response => new Response(JSON.stringify({ fields }), { status: 200 })
   const select = [
     { key: "branch", type: "string", options: [{ value: "release", label: "Release" }, { value: "feature", label: "Feature" }] },
   ]
 
   it("names the session on the first line of an answer", async () => {
-    const { fetchImpl } = recorder([detail([{ key: "answer", type: "string" }]), new Response(null, { status: 204 })])
-    const d = await deps(fetchImpl)
+    const { forms } = formRecorder([{ key: "answer", type: "string" }])
+    const d = await deps(forms)
     await d.store.add(prompt())
 
     const reply = (await handleInbound(message("yes please"), d)) ?? ""
@@ -746,56 +758,53 @@ describe("answers, free text and dead forms", () => {
   })
 
   it("names an untitled session by its id, so the answer is never ambiguous", async () => {
-    const { fetchImpl } = recorder([])
-    const d = await deps(fetchImpl)
+    const { forms } = formRecorder()
+    const d = await deps(forms)
     d.selected.sessionID = "ses_2"
 
     expect((await handleInbound(message("/relay select ses_2"), d))?.split("\n")[0]).toBe("🤖 Relay · *ses_2*")
   })
 
   it("takes typed text for a field whose options do not match", async () => {
-    const { calls, fetchImpl } = recorder([detail(select), new Response(null, { status: 204 })])
-    const d = await deps(fetchImpl)
+    const { calls, forms } = formRecorder(select)
+    const d = await deps(forms)
     await d.store.add(prompt())
 
     const reply = (await handleInbound(message("hotfix-42"), d)) ?? ""
 
-    // the server accepts strings, so the typed answer goes through instead of a "not one of" error
-    expect(JSON.parse(String(calls[1]?.init.body))).toEqual({ answer: { branch: "hotfix-42" } })
+    // the host takes strings, so the typed answer goes through instead of a "not one of" error
+    expect(calls[1]?.input.answer).toEqual({ branch: "hotfix-42" })
     expect(reply).toContain("answered")
   })
 
   it('reads "Other: <text>" as the answer itself, even when it looks like an option', async () => {
-    const { calls, fetchImpl } = recorder([detail(select), new Response(null, { status: 204 })])
-    const d = await deps(fetchImpl)
+    const { calls, forms } = formRecorder(select)
+    const d = await deps(forms)
     await d.store.add(prompt())
 
     await handleInbound(message("Other: a"), d)
 
-    expect(JSON.parse(String(calls[1]?.init.body))).toEqual({ answer: { branch: "a" } })
+    expect(calls[1]?.input.answer).toEqual({ branch: "a" })
   })
 
   it("keeps a multiselect part that matches no option, as typed", async () => {
-    const { calls, fetchImpl } = recorder([
-      detail([{ key: "tags", type: "multiselect", options: [{ value: "a", label: "A" }, { value: "b", label: "B" }] }]),
-      new Response(null, { status: 204 }),
+    const { calls, forms } = formRecorder([
+      { key: "tags", type: "multiselect", options: [{ value: "a", label: "A" }, { value: "b", label: "B" }] },
     ])
-    const d = await deps(fetchImpl)
+    const d = await deps(forms)
     await d.store.add(prompt())
 
     await handleInbound(message("a, custom-tag"), d)
 
-    expect(JSON.parse(String(calls[1]?.init.body))).toEqual({ answer: { tags: ["a", "custom-tag"] } })
+    expect(calls[1]?.input.answer).toEqual({ tags: ["a", "custom-tag"] })
   })
 
   it("says what it could not read, and how to retry", async () => {
-    const { fetchImpl } = recorder([
-      detail([
-        { key: "first", type: "string", required: true },
-        { key: "second", type: "string", required: true },
-      ]),
+    const { forms } = formRecorder([
+      { key: "first", type: "string", required: true },
+      { key: "second", type: "string", required: true },
     ])
-    const d = await deps(fetchImpl)
+    const d = await deps(forms)
     await d.store.add(prompt())
 
     const reply = (await handleInbound(message("just some prose"), d)) ?? ""
@@ -806,21 +815,33 @@ describe("answers, free text and dead forms", () => {
   })
 
   it("calls a form that is gone already answered, in one clean line", async () => {
-    const { calls, fetchImpl } = recorder([
-      detail([{ key: "answer", type: "string" }]),
-      new Response("not found", { status: 404 }),
-    ])
-    const d = await deps(fetchImpl)
+    // the host's client error carries the status in its cause, as a 404 does
+    const { calls, forms } = formRecorder(
+      [{ key: "answer", type: "string" }],
+      new Error("UnexpectedStatus: 404", { cause: { status: 404 } }),
+    )
+    const d = await deps(forms)
     await d.store.add(prompt())
 
     const reply = (await handleInbound(message("main"), d)) ?? ""
 
-    expect(calls[1]?.init.method).toBe("POST")
+    expect(calls[1]?.method).toBe("reply")
     expect(reply).toContain("form frm_1 is already answered or cancelled elsewhere")
     expect(reply).not.toContain("⚠️")
     expect(reply.match(/⌛/g)).toHaveLength(1)
     expect(d.store.get("msg-1")?.status).toBe("resolved")
     // the dead record must not answer a second reply
     expect(d.store.resolve("whatsapp", "me@s.whatsapp.net", "me@s.whatsapp.net")).toBeUndefined()
+  })
+
+  it("calls a form that is gone already answered when the host names the status only", async () => {
+    const { forms } = formRecorder([{ key: "answer", type: "string" }], new Error("UnexpectedStatus: 404"))
+    const d = await deps(forms)
+    await d.store.add(prompt())
+
+    const reply = (await handleInbound(message("main"), d)) ?? ""
+
+    expect(reply).toContain("form frm_1 is already answered or cancelled elsewhere")
+    expect(d.store.get("msg-1")?.status).toBe("resolved")
   })
 })

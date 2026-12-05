@@ -14,6 +14,7 @@ import {
   type SessionInfo,
 } from "./interactions/inbound.js"
 import type { CorrelationStore } from "./interactions/correlation.js"
+import type { FormApi } from "./pairing.js"
 import { createRetryQueue, type RetryQueue } from "./retry.js"
 import { discordProvider } from "./providers/discord.js"
 import { closeHint, type GatewayClose, type GatewaySocket } from "./providers/discord-gateway.js"
@@ -51,8 +52,8 @@ export interface ProviderDeps {
   dedupe?: DedupeStore
   /** Drops content that already landed on a transport, so a restart or a retry cannot repeat it. */
   guard?: ContentGuard
-  /** OpenCode server base URL for form replies. */
-  serverURL?: string
+  /** The plugin host's form API (`ctx.session.form`), for form replies. */
+  forms?: FormApi
   /** Discord HTTP client; defaults to the global fetch. */
   fetchImpl?: typeof fetch
   /** Discord gateway socket; defaults to `ws`, tests inject a stub. */
@@ -144,7 +145,7 @@ export async function createTransports(
   env: Record<string, string | undefined> = process.env,
   deps: ProviderDeps = {},
 ): Promise<Relay> {
-  const { store, configPath, sessions, models, replyPermission, serverURL, prompt, fetchImpl, guard } = deps
+  const { store, configPath, sessions, models, replyPermission, prompt, fetchImpl, guard } = deps
   const selected: { sessionID?: string } = deps.selected ?? {}
   // set by the WhatsApp branch, so /relay pair works from the phone as well as the TUI
   let pairWhatsApp: ((phoneNumber: string) => Promise<string>) | undefined
@@ -176,7 +177,7 @@ export async function createTransports(
           ...(sessions === undefined ? {} : { sessions }),
           ...(models === undefined ? {} : { models }),
           ...(replyPermission === undefined ? {} : { replyPermission }),
-          ...(serverURL === undefined ? {} : { serverURL }),
+          ...(deps.forms === undefined ? {} : { forms: deps.forms }),
           ...(prompt === undefined ? {} : { prompt }),
           ...(groupWhatsApp === undefined ? {} : { group: groupWhatsApp }),
           ...(deps.sendImage === undefined ? {} : { image: deps.sendImage }),

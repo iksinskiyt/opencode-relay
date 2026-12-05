@@ -1,5 +1,4 @@
 import { readFileSync } from "node:fs"
-import { homedir } from "node:os"
 import { dirname, join } from "node:path"
 import pino from "pino"
 import qrcode from "qrcode-terminal"
@@ -9,17 +8,7 @@ import type { CorrelationStore } from "./interactions/correlation.js"
 import { LINKED_TEXT, linkDiscord, gatewayState } from "./providers/discord.js"
 import { closeHint } from "./providers/discord-gateway.js"
 import type { PairingSocket } from "./providers/whatsapp.js"
-import { NETWORK_TIMEOUT_MS } from "./timeout.js"
 
-/**
- * Last resort only: `opencode serve` picks an ephemeral port and records it in the service file, so
- * these are guesses. 4096 is a conventional local port; 28894 is what this project's host happened
- * to pick. The registration file, when present, is tried first.
- */
-const PROBE_PORTS = [4096, 28894]
-const PROBE_TIMEOUT_MS = 1_000
-const MISSING_SERVER =
-  "no local OpenCode server found: start `opencode serve` so it registers its URL, or set OPENCODE_SERVER_URL to that URL in the plugin's environment"
 const PROVIDER_KEY = "provider"
 const NUMBER_KEY = "number"
 const TARGET_KEY = "target"
@@ -81,25 +70,13 @@ export interface PairTextDeps {
   pairing?: PairingDeps
 }
 
-/** Base URL and fetch override shared by the form HTTP calls. */
-export interface ServerDeps {
-  serverURL?: string
-  fetchImpl?: typeof fetch
-  /** Environment for discovery; defaults to process.env. */
-  env?: Record<string, string | undefined>
-}
-
-/** A reachable local server and the auth its registration file declares. */
-export interface ServerEndpoint {
-  url: string
-  headers: Record<string, string>
-}
-
 /** Where the interactive pair form goes. */
-export interface PairFormDeps extends ServerDeps {
+export interface PairFormDeps {
   store: CorrelationStore
   /** Session whose TUI shows the popup. */
   sessionID: string
+  /** The plugin host's form API (`ctx.session.form`). */
+  forms: FormApi
 }
 
 export type FormValue = string | number | boolean | readonly string[]
@@ -114,6 +91,38 @@ interface FormField {
   options?: ReadonlyArray<{ value: string; label: string }>
 }
 
+/** A field as the host reports it (`ctx.session.form.get`): only what a chat answer needs. */
+export interface FormFieldView {
+  readonly key?: string
+  readonly title?: string
+  readonly type?: string
+  readonly hidden?: boolean
+  readonly required?: boolean
+  readonly options?: ReadonlyArray<{ readonly value?: string; readonly label?: string }>
+}
+
+/**
+ * The plugin host's form API (`ctx.session.form`), the only path to a session form: `create` opens
+ * one in the TUI, `get` reads its fields, `reply` answers it, `cancel` kills it. The plugin host
+ * owns the server connection, so the relay never speaks HTTP to it.
+ */
+export interface FormApi {
+  create: (input: {
+    readonly sessionID: string
+    readonly title: string
+    readonly fields: readonly FormField[]
+  }) => Promise<{ readonly id: string }>
+  get: (input: { readonly sessionID: string; readonly formID: string }) => Promise<{
+    readonly fields?: readonly FormFieldView[]
+  }>
+  reply: (input: {
+    readonly sessionID: string
+    readonly formID: string
+    readonly answer: Readonly<Record<string, FormValue>>
+  }) => Promise<void>
+  cancel: (input: { readonly sessionID: string; readonly formID: string }) => Promise<void>
+}
+
 /** The notice a form answer produces; same shape as a command reply. */
 export interface PairNotice {
   sessionID: string
@@ -121,8 +130,12 @@ export interface PairNotice {
   description: string
 }
 
-export interface PairReplyDeps extends PairTextDeps, ServerDeps {
+export interface PairReplyDeps extends PairTextDeps {
   store: CorrelationStore
+  /** The plugin host's form API (`ctx.session.form`). */
+  forms: FormApi
+  /** Discord HTTP client; defaults to the global fetch. */
+  fetchImpl?: typeof fetch
   notice: (message: PairNotice) => Promise<void>
 }
 
@@ -225,7 +238,7 @@ export async function pairChoice(
     // no token means no live check, and a linked target has nothing left to do: text either way
     if (pairingToken(deps) === undefined || discordReady(state.config)) return pairText([choice], deps)
     await createForm(
-      { store: deps.store, sessionID, ...serverOf(deps) },
+      { store: deps.store, sessionID, forms: deps.forms },
       "Discord target",
       [
         {
@@ -245,7 +258,7 @@ export async function pairChoice(
   }
   if (state.link !== "linked" && (state.config.whatsapp.target ?? "").replace(/\D/g, "") === "") {
     await createForm(
-      { store: deps.store, sessionID, ...serverOf(deps) },
+      { store: deps.store, sessionID, forms: deps.forms },
       "WhatsApp number",
       [
         {
@@ -308,7 +321,7 @@ export async function handlePairReply(
     const choice = reply.answer[TARGET_KEY]
     if (choice === "channel" || choice === "dm") {
       await createForm(
-        { store: deps.store, sessionID: reply.sessionID, ...serverOf(deps) },
+        { store: deps.store, sessionID: reply.sessionID, forms: deps.forms },
         choice === "dm" ? "Discord user ID" : "Discord channel ID",
         [
           {
@@ -404,107 +417,6 @@ async function gatewayHint(deps: PairTextDeps): Promise<string> {
   } catch (error) {
     log.warn({ error }, "discord command registration after pairing failed")
   }
-}
-
-/**
- * The local OpenCode server the form endpoints live on. The plugin Context exposes no URL, so:
- * explicit dep -> OPENCODE_SERVER_URL -> the registration file a local `opencode serve` writes at
- * `<state>/opencode/service.json` (ephemeral URL + password) -> a bounded probe of the usual ports.
- * The registration's Basic auth is carried onto the override and the probe too: a server that
- * requires it would reject both otherwise.
- */
-export async function serverEndpoint(deps: ServerDeps): Promise<ServerEndpoint> {
-  const env = deps.env ?? process.env
-  // parse only, no network: the password is needed even when another URL is used
-  const registration = await registered(env)
-  const auth = registration?.headers ?? {}
-  if (deps.serverURL !== undefined) return { url: deps.serverURL, headers: localAuth(deps.serverURL, auth) }
-  const override = env.OPENCODE_SERVER_URL
-  if (override !== undefined && override !== "") return { url: override, headers: localAuth(override, auth) }
-  if (registration !== undefined && (await alive(registration, deps))) return registration
-  const found = await probe(deps, auth)
-  if (found === undefined) throw new Error(MISSING_SERVER)
-  return found
-}
-
-/** The registration password is local; never send it to a host the override points at remotely. */
-function localAuth(url: string, auth: Record<string, string>): Record<string, string> {
-  try {
-    const { hostname } = new URL(url)
-    return hostname === "127.0.0.1" || hostname === "::1" || hostname === "localhost" ? auth : {}
-  } catch {
-    return {}
-  }
-}
-
-/** The registration file a service-shaped `opencode serve` writes; read, not required. */
-function serviceFile(env: Record<string, string | undefined>): string {
-  return join(env.XDG_STATE_HOME ?? join(homedir(), ".local", "state"), "opencode", "service.json")
-}
-
-async function registered(env: Record<string, string | undefined>): Promise<ServerEndpoint | undefined> {
-  let info: { url?: unknown; password?: unknown }
-  try {
-    info = JSON.parse(readFileSync(serviceFile(env), "utf8")) as { url?: unknown; password?: unknown }
-  } catch {
-    return undefined
-  }
-  if (typeof info.url !== "string" || info.url === "") return undefined
-  const headers =
-    typeof info.password === "string" && info.password !== ""
-      ? { authorization: `Basic ${Buffer.from(`opencode:${info.password}`).toString("base64")}` }
-      : {}
-  return { url: info.url.replace(/\/+$/, ""), headers }
-}
-
-/** `/api/info` answers on any live server, so one cheap request tells live from stale. */
-async function alive(endpoint: ServerEndpoint, deps: ServerDeps): Promise<boolean> {
-  try {
-    const response = await (deps.fetchImpl ?? fetch)(`${endpoint.url}/api/info`, {
-      headers: endpoint.headers,
-      signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
-    })
-    return response.ok
-  } catch {
-    return false
-  }
-}
-
-/** Bounded: two ports, one second each, in parallel; the first port that answers wins. */
-async function probe(deps: ServerDeps, auth: Record<string, string> = {}): Promise<ServerEndpoint | undefined> {
-  const candidates: ServerEndpoint[] = PROBE_PORTS.map((port) => ({
-    url: `http://127.0.0.1:${port}`,
-    headers: auth,
-  }))
-  const live = await Promise.all(candidates.map(async (candidate) => ((await alive(candidate, deps)) ? candidate : undefined)))
-  return live.find((endpoint) => endpoint !== undefined)
-}
-
-/** A non-2xx answer from the local server; the status lets a caller tell "gone" from "wrong". */
-export class HttpError extends Error {
-  constructor(
-    readonly status: number,
-    message: string,
-  ) {
-    super(message)
-  }
-}
-
-export async function request<T>(
-  server: ServerEndpoint,
-  path: string,
-  init: RequestInit,
-  deps: ServerDeps,
-): Promise<T> {
-  const url = `${server.url}${path}`
-  const response = await (deps.fetchImpl ?? fetch)(url, {
-    ...init,
-    // the same deadline as the rest of the relay: a form answer may not hang a chat reply
-    signal: init.signal ?? AbortSignal.timeout(NETWORK_TIMEOUT_MS),
-    headers: { "content-type": "application/json", ...server.headers },
-  })
-  if (!response.ok) throw new HttpError(response.status, `${init.method ?? "GET"} ${url} failed: ${response.status}`)
-  return (response.status === 204 ? undefined : await response.json()) as T
 }
 
 interface WhatsAppState {
@@ -702,38 +614,22 @@ function open(deps: PairTextDeps): (authDir: string) => Promise<PairingSocket> {
   )
 }
 
-/** POSTs a form to the local server and records it as the live pair step. */
+/** Opens a form in the TUI and records it as the live pair step. */
 async function createForm(
   deps: PairFormDeps,
   title: string,
   fields: FormField[],
   stage: "provider" | "number" | "discord-target" | "discord-channel" | "discord-dm",
 ): Promise<void> {
-  const server = await serverEndpoint(deps)
-  const created = await request<{ data?: { id?: string } }>(
-    server,
-    `/api/session/${encodeURIComponent(deps.sessionID)}/form`,
-    { method: "POST", body: JSON.stringify({ title, fields }) },
-    deps,
-  )
-  const formID = created.data?.id
-  if (formID === undefined) throw new Error("form creation returned no id")
+  const created = await deps.forms.create({ sessionID: deps.sessionID, title, fields })
   await deps.store.add({
     provider: "",
     externalUserID: "",
     chatID: "",
-    messageID: formID,
+    messageID: created.id,
     sessionID: deps.sessionID,
     type: "pairing",
-    formID,
+    formID: created.id,
     pair: stage,
   })
-}
-
-function serverOf(deps: PairReplyDeps): ServerDeps {
-  return {
-    ...(deps.serverURL === undefined ? {} : { serverURL: deps.serverURL }),
-    ...(deps.fetchImpl === undefined ? {} : { fetchImpl: deps.fetchImpl }),
-    ...(deps.pairing?.env === undefined ? {} : { env: deps.pairing.env }),
-  }
 }

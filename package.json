@@ -30,7 +30,7 @@
     "lint": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@opencode/plugin": "^2.3.0",
+    "@opencode/plugin": "^2.4.5",
     "@whiskeysockets/baileys": "^7.0.0-rc14",
     "pino": "^9.5.0",
     "qrcode-terminal": "^0.12.0",

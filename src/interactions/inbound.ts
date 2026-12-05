@@ -7,13 +7,12 @@ import { CATEGORIES, type Category, type InboundMessage, type TransportStatus } 
 import {
   createPairForm,
   discordInvite,
-  HttpError,
   linkState,
   PAIR_USAGE,
   pairChoice,
   pairText,
-  request,
-  serverEndpoint,
+  type FormApi,
+  type FormFieldView as FormField,
   type PairingDeps,
 } from "../pairing.js"
 import { identity } from "../notify.js"
@@ -34,16 +33,6 @@ const MODEL_LINES = 25
 const PROMPT_LIMIT = 2_000
 
 export type Decision = "once" | "always" | "reject"
-
-/** A form field as `GET /api/session/:id/form/:formID` reports it (see @opencode/schema Form). */
-interface FormField {
-  readonly key?: string
-  readonly title?: string
-  readonly type?: string
-  readonly hidden?: boolean
-  readonly required?: boolean
-  readonly options?: ReadonlyArray<{ readonly value?: string; readonly label?: string }>
-}
 
 /** One answer value, the shape `session.form.reply` accepts. */
 type FormValue = string | number | boolean | string[]
@@ -86,8 +75,9 @@ export interface RelayCommandDeps {
   pairing?: PairingDeps
   /** Correlation store for the `/relay pair` popup; absent when the caller has none. */
   store?: CorrelationStore
-  /** OpenCode server base URL, for form replies and the pair popup. */
-  serverURL?: string
+  /** The plugin host's form API (`ctx.session.form`), for pair popups and form replies. */
+  forms?: FormApi
+  /** Discord HTTP client; defaults to the global fetch. */
   fetchImpl?: typeof fetch
   /** `/relay group`: creates or reuses the transport group and persists it as the target. */
   group?: () => Promise<GroupResult>
@@ -340,21 +330,16 @@ export async function relayCommand(text: string, deps: RelayCommandDeps, session
 }
 
 /**
- * `/relay pair` with no argument opens the provider popup when the caller has a session and store;
- * a provider argument goes through the same next-step routing, so a missing target opens its form
- * instead of printing setup steps. Only a caller without a store keeps the chat-text path.
+ * `/relay pair` with no argument opens the provider popup when the caller has a session, a store
+ * and the host's form API; a provider argument goes through the same next-step routing, so a
+ * missing target opens its form instead of printing setup steps. Only a caller without those keeps
+ * the chat-text path.
  */
 async function pair(args: string[], deps: RelayCommandDeps, sessionID?: string): Promise<string> {
   const choice = args[0]?.toLowerCase()
-  if (deps.store !== undefined && sessionID !== undefined) {
+  if (deps.store !== undefined && sessionID !== undefined && deps.forms !== undefined) {
     if (args.length === 0) {
-      return createPairForm({
-        store: deps.store,
-        sessionID,
-        ...(deps.serverURL === undefined ? {} : { serverURL: deps.serverURL }),
-        ...(deps.fetchImpl === undefined ? {} : { fetchImpl: deps.fetchImpl }),
-        ...(deps.pairing?.env === undefined ? {} : { env: deps.pairing.env }),
-      })
+      return createPairForm({ store: deps.store, sessionID, forms: deps.forms })
     }
     if (choice === "discord" || choice === "whatsapp") {
       try {
@@ -363,8 +348,8 @@ async function pair(args: string[], deps: RelayCommandDeps, sessionID?: string):
             store: deps.store,
             configPath: deps.configPath,
             notice: async () => {},
+            forms: deps.forms,
             ...(deps.pairing === undefined ? {} : { pairing: deps.pairing }),
-            ...(deps.serverURL === undefined ? {} : { serverURL: deps.serverURL }),
             ...(deps.fetchImpl === undefined ? {} : { fetchImpl: deps.fetchImpl }),
           })) ?? "pair: answer the form to continue"
         )
@@ -710,13 +695,9 @@ function answersOf(fields: readonly FormField[], text: string): Record<string, F
 }
 
 /**
- * Forms go over HTTP: @opencode/plugin 2.3.0 exposes `ctx.session.list/generate/prompt/...` but no
- * form API on the plugin Context, so the only path is the local server, with these routes from
- * @opencode/protocol:
- *   GET    /api/session/{sessionID}/form/{formID}          -> { fields: Form.Fields }
- *   POST   /api/session/{sessionID}/form/{formID}/reply    body { answer: Form.Answer } -> 204
- *   DELETE /api/session/{sessionID}/form/{formID}          -> 204 (cancel)
- * The Context exposes no server URL either; `serverEndpoint` discovers it (see ../pairing.ts).
+ * Forms go through the host's form API (`ctx.session.form`): `get` reads the fields, `reply`
+ * answers the form and `cancel` kills it. The plugin host owns the server connection, so the relay
+ * never speaks HTTP to it.
  */
 async function replyForm(
   pending: PendingInteraction,
@@ -726,14 +707,16 @@ async function replyForm(
 ): Promise<FormOutcome> {
   const formID = pending.formID
   if (formID === undefined) return { reply: `⚠️ prompt ${pending.messageID} has no formID`, settled: false }
-  const path = `/api/session/${encodeURIComponent(sessionID)}/form/${encodeURIComponent(formID)}`
+  const forms = deps.forms
+  if (forms === undefined) {
+    return { reply: `⚠️ form ${formID} not answered: form replies need the plugin host (ctx.session.form)`, settled: false }
+  }
   try {
-    const server = await serverEndpoint(deps)
     if (CANCEL.test(text)) {
-      await request(server, path, { method: "DELETE" }, deps)
+      await forms.cancel({ sessionID, formID })
       return { reply: `🚫 form ${formID} cancelled`, settled: true }
     }
-    const detail = await request<{ fields?: FormField[] }>(server, path, {}, deps)
+    const detail = await forms.get({ sessionID, formID })
     const targets = answerable(detail.fields ?? [])
     const given = answersOf(detail.fields ?? [], text)
     if (typeof given === "string") return { reply: given, settled: false }
@@ -755,20 +738,28 @@ async function replyForm(
         settled: false,
       }
     }
-    await request(server, `${path}/reply`, { method: "POST", body: JSON.stringify({ answer }) }, deps)
+    await forms.reply({ sessionID, formID, answer })
     return { reply: `✅ form ${formID} answered (${Object.keys(answer).join(", ")})`, settled: true }
   } catch (error) {
     // the form was answered or cancelled elsewhere (the TUI, another chat): the record is dead, so
-    // drop it and say so in one line instead of stacking an HTTP error on top
-    if (error instanceof HttpError && error.status === 404) {
+    // drop it and say so in one line instead of stacking an error on top
+    if (gone(error)) {
       return {
         reply: `⌛ form ${formID} is already answered or cancelled elsewhere; ask the agent to raise it again`,
         settled: true,
       }
     }
-    // an HTTP failure must reach the user and leave the form pending, never vanish into a log
+    // a failed call must reach the user and leave the form pending, never vanish into a log
     return { reply: `⚠️ form ${formID} not answered: ${(error as Error).message}`, settled: false }
   }
+}
+
+/** The host's 404 for a form that is gone: the client error carries the status in its cause. */
+function gone(error: unknown): boolean {
+  const cause = (error as { cause?: { status?: unknown } } | undefined)?.cause
+  if (cause?.status === 404) return true
+  // the host may report the status in the message instead of the cause
+  return /\b404\b/.test((error as Error | undefined)?.message ?? "")
 }
 
 /** Permissions go through `ctx.permission.reply`; there is no HTTP guess left in this path. */

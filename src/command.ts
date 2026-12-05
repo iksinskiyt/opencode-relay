@@ -3,6 +3,7 @@ import type { ModelRef } from "./ai.js"
 import type { TransportStatus } from "./envelope.js"
 import type { CorrelationStore } from "./interactions/correlation.js"
 import { relayCommand, type GroupResult, type PairingDeps, type SessionInfo } from "./interactions/inbound.js"
+import type { FormApi } from "./pairing.js"
 
 export interface CommandDeps {
   /** config.json, for /relay notifications and status. */
@@ -25,9 +26,11 @@ export interface CommandDeps {
   group?: () => Promise<GroupResult>
   /** ctx.session.prompt: forwards a plain inbound message into a session. */
   prompt?: (input: { sessionID: string; text: string }) => Promise<void>
-  /** Correlation store and local server for the interactive pair popup. */
+  /** Correlation store and the host's form API, for the interactive pair popup. */
   store?: CorrelationStore
-  serverURL?: string
+  /** The plugin host's form API (`ctx.session.form`), for pair popups and form replies. */
+  forms?: FormApi
+  /** Discord HTTP client; defaults to the global fetch. */
   fetchImpl?: typeof fetch
   /** `/relay send`: posts one image to every live transport. */
   image?: (input: { path: string; caption?: string }) => Promise<string>

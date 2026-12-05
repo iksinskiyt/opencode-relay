@@ -26,7 +26,7 @@ The pair notices name the entry they wrote. Editing `security.allowlist` in `con
 and is the fallback when a pair cannot write the file.
 
 Commands can change notification settings and answer form
-and permission prompts, and a form/permission reply is forwarded to the local OpenCode server, so
+and permission prompts, and a form/permission reply is forwarded to the plugin host, so
 only add people who should be able to approve tool calls in your sessions.
 
 ## Credentials

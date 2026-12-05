@@ -92,7 +92,7 @@ native slash command with descriptions, required flags and choices.
 | `/relay help` | every subcommand plus current values |
 
 CLI, for the terminal: `opencode-relay status | doctor | pair | config`. The details, including the
-form-answer rules and the server discovery, are in [docs/configuration.md](docs/configuration.md).
+form-answer rules, are in [docs/configuration.md](docs/configuration.md).
 
 ## Configuration
 
@@ -120,7 +120,7 @@ retry queues, dedupe). No daemon, no Docker, no database — the plugin host own
 `ctx.event.subscribe` → `notify.ts` (`reduce`: event → envelope) → batching → optional AI summary →
 `router.ts` (fan out to every live transport) → provider (`whatsapp.ts`, `discord.ts`). Inbound is the
 same path backwards: provider → `interactions/inbound.ts` (command, prompt reply, form/permission) →
-the plugin host or the local server. One envelope, one router, pluggable transports: adding a
+the plugin host. One envelope, one router, pluggable transports: adding a
 transport changes no routing code.
 
 Normative behaviour — envelope, delivery guarantees, failure modes — lives in
@@ -131,7 +131,7 @@ Normative behaviour — envelope, delivery guarantees, failure modes — lives i
 v0.1.0. `bun run test` covers the envelope, routing, batching, both providers' send paths, the
 Discord gateway, correlation, pairing and the form/permission answer paths. Not yet proven end to
 end against live services: a real WhatsApp QR link, a real Discord bot in a real server, form replies
-against a running OpenCode server, and the AI summary call. [TESTING.md](TESTING.md) lists what to
+against a running OpenCode host, and the AI summary call. [TESTING.md](TESTING.md) lists what to
 exercise by hand.
 
 ## Docs

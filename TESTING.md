@@ -77,8 +77,9 @@ Discord (needs a bot token, plus a channel ID or a user ID for DMs):
    environment, and the bot remains in the server until removed in Discord.
 
 Unverified live paths: WhatsApp QR pairing/delivery, Discord gateway/slash-command registration
-against the real API, form replies against a live local server, and the AI summary call. The form
-routes themselves are verified against `@opencode/protocol`; the tests drive them with a stub server.
+against the real API, form replies against a live host, and the AI summary call. The form calls
+themselves are verified against the host's API surface (`ctx.session.form`); the tests drive them
+with a stub of that API.
 
 Answering a form from chat: the question message lists every field and its options. Reply once for a
 single field (option letter, label or value is accepted), with `1: <answer>` lines for several, or
@@ -86,17 +87,15 @@ single field (option letter, label or value is accepted), with `1: <answer>` lin
 text looks like an option; only a boolean or a number field refuses prose, and the reply then says how
 to retry. After 15 minutes the form expires and the relay says so instead of forwarding the answer. A
 form answered in the TUI settles its chat prompt at once, and an answer that still hits a dead form is
-answered "already answered or cancelled elsewhere" instead of an HTTP error.
+answered "already answered or cancelled elsewhere" instead of an error.
 
 Notifications carry the assistant's full response text (the transports split long messages), with a
-`summary:` line above it when `aiProcessing` names a model.
+`summary:` line above it when `aiProcessing` names a model. The model list is asked for when a summary
+is due, so a host that was still starting when the plugin loaded is asked again instead of leaving the
+summary out until the next restart.
 
-The form paths find the server at runtime: `OPENCODE_SERVER_URL` from the environment first, then the
-registration file the server writes (`$env:XDG_STATE_HOME` or `$HOME\.local\state`, then
-`opencode\service.json`), which carries the current ephemeral port and password. Only when that file
-is missing or stale are `127.0.0.1:4096` and `127.0.0.1:28894` probed, one second each, in parallel.
-To pin a server by hand: `$env:OPENCODE_SERVER_URL = "http://127.0.0.1:28894"` before starting
-OpenCode; with no server found the relay answers in chat telling you to set it.
+Forms go through the host's API (`ctx.session.form`), so the relay speaks no HTTP to the OpenCode
+server: there is no server URL, port probe or password to set any more.
 
 ## State written while testing
 

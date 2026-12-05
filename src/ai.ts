@@ -106,6 +106,9 @@ export type GenerateText = (input: {
   readonly model: ModelRef
 }) => Promise<{ readonly text: string }>
 
+/** The host's model list (`ctx.model.list`), asked for when it is needed. */
+export type ListModels = () => Promise<readonly ModelRef[]>
+
 const PROMPT = (text: string): string =>
   [
     "Summarise this OpenCode progress update for a chat notification in at most three short lines.",
@@ -137,35 +140,49 @@ const SUMMARY_HEADER = "summary:"
 
 /** Wraps the configured model; without a generator (or model) the envelope passes through. */
 export class ModelProcessor implements Processor {
-  /** Resolution at construction, for the host's startup log. */
-  readonly model: ModelRef | null
   private config: Config
-  private readonly available: readonly ModelRef[]
+  /** The last good model list; the host's answer is kept until a better one arrives. */
+  private available: readonly ModelRef[]
+  private readonly listModels: ListModels
   private readonly generate: GenerateText | undefined
   private readonly configPath: string | undefined
 
   constructor(
     config: Config,
-    availableModels: readonly ModelRef[] = [],
+    listModels: ListModels = async () => [],
     generate?: GenerateText,
     configPath?: string,
   ) {
     this.config = config
-    this.available = availableModels
+    this.available = []
+    this.listModels = listModels
     this.generate = generate
     this.configPath = configPath
-    this.model = resolveModel(config, availableModels)
   }
 
   async summarize(envelope: Envelope): Promise<Envelope> {
     // `/relay model` rewrites config.json: honour it without a host restart
-    const model = resolveModel(await this.current(), this.available)
+    const model = await this.resolve(await this.current())
     if (model === null) return envelope
     const summary = await summarizePass(envelope.text, model, this.generate)
     // summary first, full text below: a short read on top, never a replacement that drops paragraphs
     return summary === envelope.text
       ? envelope
       : { ...envelope, text: `${SUMMARY_HEADER} ${summary}\n\n${envelope.text}` }
+  }
+
+  /**
+   * The configured model against the host's list. The list is asked for on demand: the plugin loads
+   * in the background, so a list frozen at setup can be empty while the host is still starting. A
+   * miss re-queries the host and keeps the last good list.
+   */
+  private async resolve(config: Config): Promise<ModelRef | null> {
+    const known = resolveModel(config, this.available)
+    if (known !== null) return known
+    if (!config.aiProcessing.enabled) return null
+    const models = await this.listModels().catch(() => this.available)
+    if (models.length > 0) this.available = models
+    return resolveModel(config, this.available)
   }
 
   /** The config on disk when there is a path; a read failure keeps the last good one. */

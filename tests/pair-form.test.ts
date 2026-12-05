@@ -7,6 +7,7 @@ import { createCorrelationStore, DEFAULT_TTL_MS } from "../src/interactions/corr
 import { relayCommand, type RelayCommandDeps } from "../src/interactions/inbound.js"
 import {
   createPairForm,
+  type FormApi,
   type FormValue,
   handlePairReply,
   type PairFormDeps,
@@ -16,7 +17,6 @@ import {
 import { LINKED_TEXT } from "../src/providers/discord.js"
 import type { PairingSocket } from "../src/providers/whatsapp.js"
 
-const SERVER = "http://127.0.0.1:4096"
 const SESSION = "ses_1"
 const example = JSON.parse(await readFile(new URL("../examples/config.example.json", import.meta.url), "utf8"))
 
@@ -93,15 +93,22 @@ const harness = async (options: Options = {}) => {
     if (call.url.endsWith("/messages")) return new Response(JSON.stringify({ id: "posted_1" }))
     return new Response(JSON.stringify({ id: "ch_1" }))
   }
-  // each form POST answers with a fresh frm_ id, as the server does
-  let formCount = 0
   const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
     const call = { url: String(url), init: init ?? {} }
     calls.push(call)
-    if (call.url.startsWith("https://discord.com/")) return (options.discord ?? okDiscord)(call)
-    formCount++
-    return new Response(JSON.stringify({ data: { id: `frm_${formCount}` } }), { status: 200 })
+    return (options.discord ?? okDiscord)(call)
   }) as typeof fetch
+  // the host's form API: each create answers with a fresh frm_ id, as the host does
+  let formCount = 0
+  const formApi: FormApi = {
+    create: vi.fn(async () => {
+      formCount++
+      return { id: `frm_${formCount}` }
+    }),
+    get: vi.fn(async () => ({ fields: [] })),
+    reply: vi.fn(async () => undefined),
+    cancel: vi.fn(async () => undefined),
+  }
   const notices: PairNotice[] = []
   const code = vi.fn(async (_phone: string) => "ABCD1234")
   // stand-in for the Baileys pairing socket: no network, records the open/auth dir and the close
@@ -146,12 +153,12 @@ const harness = async (options: Options = {}) => {
           openPairingSocket,
           ...(options.flip === undefined ? {} : { flipProvider: options.flip }),
         }
-  const forms: PairFormDeps = { store, sessionID: SESSION, serverURL: SERVER, fetchImpl }
+  const formDeps: PairFormDeps = { store, sessionID: SESSION, forms: formApi }
   const replies: PairReplyDeps = {
     store,
     configPath,
     pairing,
-    serverURL: SERVER,
+    forms: formApi,
     fetchImpl,
     notice: async (message) => {
       notices.push(message)
@@ -162,7 +169,7 @@ const harness = async (options: Options = {}) => {
     provider: options.socket === "none" ? "mock" : "whatsapp",
     selected: {},
     store,
-    serverURL: SERVER,
+    forms: formApi,
     fetchImpl,
     pairing,
   }
@@ -171,7 +178,8 @@ const harness = async (options: Options = {}) => {
     code,
     notices,
     store,
-    forms,
+    forms: formDeps,
+    formApi,
     replies,
     opened,
     closed,
@@ -191,9 +199,8 @@ describe("interactive /relay pair form", () => {
 
     const text = await createPairForm(h.forms)
 
-    expect(h.calls[0]?.url).toBe(`${SERVER}/api/session/${SESSION}/form`)
-    expect(h.calls[0]?.init.method).toBe("POST")
-    expect(JSON.parse(String(h.calls[0]?.init.body))).toEqual({
+    expect(h.formApi.create).toHaveBeenCalledWith({
+      sessionID: SESSION,
       title: "Pair a provider",
       fields: [
         {
@@ -213,6 +220,8 @@ describe("interactive /relay pair form", () => {
     expect(record?.type).toBe("pairing")
     expect(record?.pair).toBe("provider")
     expect(record?.formID).toBe("frm_1")
+    // the form goes through the host's API: the relay speaks no HTTP to the OpenCode server
+    expect(h.calls).toHaveLength(0)
   })
 
   it("opens the form from /relay pair without arguments when a session is at hand", async () => {
@@ -221,7 +230,7 @@ describe("interactive /relay pair form", () => {
     const text = await h.run("/relay pair", SESSION)
 
     expect(text).toContain("choose a provider")
-    expect(h.calls[0]?.url).toBe(`${SERVER}/api/session/${SESSION}/form`)
+    expect(h.formApi.create).toHaveBeenCalledTimes(1)
   })
 
   it("opens the target form for a first discord pair instead of reporting the channel missing", async () => {
@@ -232,7 +241,7 @@ describe("interactive /relay pair form", () => {
     // a missing target is the normal first pair: the form collects it, nothing says "missing"
     expect(text).not.toContain("missing")
     expect(text).toContain("answer the form")
-    const body = JSON.parse(String(h.calls[0]?.init.body)) as { title: string; fields: Array<{ key: string }> }
+    const body = h.formApi.create.mock.calls[0]?.[0] as { title: string; fields: Array<{ key: string }> }
     expect(body.title).toBe("Discord target")
     expect(body.fields[0]?.key).toBe("target")
     expect(h.store.list().find((record) => record.pair === "discord-target")).toBeDefined()
@@ -245,7 +254,7 @@ describe("interactive /relay pair form", () => {
 
     expect(text).not.toContain("whatsapp.target")
     expect(h.code).not.toHaveBeenCalled()
-    const body = JSON.parse(String(h.calls[0]?.init.body)) as { title: string }
+    const body = h.formApi.create.mock.calls[0]?.[0] as { title: string }
     expect(body.title).toBe("WhatsApp number")
     expect(h.store.list().find((record) => record.pair === "number")).toBeDefined()
   })
@@ -257,8 +266,7 @@ describe("interactive /relay pair form", () => {
     expect(await handlePairReply(answer("frm_1", { provider: "whatsapp" }), h.replies)).toBe(true)
 
     expect(h.notices).toHaveLength(0)
-    expect(h.calls[1]?.url).toBe(`${SERVER}/api/session/${SESSION}/form`)
-    const body = JSON.parse(String(h.calls[1]?.init.body)) as { title: string; fields: Array<Record<string, unknown>> }
+    const body = h.formApi.create.mock.calls[1]?.[0] as { title: string; fields: Array<Record<string, unknown>> }
     expect(body.title).toBe("WhatsApp number")
     expect(body.fields[0]).toMatchObject({ key: "number", type: "string", required: true })
     expect(h.store.get("frm_1")?.status).toBe("resolved")
@@ -279,7 +287,7 @@ describe("interactive /relay pair form", () => {
 
     await handlePairReply(answer("frm_1", { provider: "whatsapp" }), h.replies)
 
-    expect(h.calls).toHaveLength(1)
+    expect(h.formApi.create).toHaveBeenCalledTimes(1)
     expect(h.code).toHaveBeenCalledWith("491234567890")
     expect(h.notices[0]?.text).toContain("whatsapp pairing code: ABCD1234")
   })
@@ -291,7 +299,7 @@ describe("interactive /relay pair form", () => {
     await handlePairReply(answer("frm_1", { provider: "discord" }), h.replies)
 
     // no token means no live check: the form that would validate it is never opened
-    expect(h.calls).toHaveLength(1)
+    expect(h.formApi.create).toHaveBeenCalledTimes(1)
     expect(h.notices[0]?.text).toContain("DISCORD_BOT_TOKEN")
     expect(h.notices[0]?.text).toContain("/relay pair")
     expect(h.store.get("frm_1")?.status).toBe("resolved")
@@ -304,7 +312,7 @@ describe("interactive /relay pair form", () => {
 
     await handlePairReply(answer("frm_1", { provider: "discord" }), h.replies)
 
-    const target = JSON.parse(String(h.calls[1]?.init.body)) as {
+    const target = h.formApi.create.mock.calls[1]?.[0] as {
       title: string
       fields: Array<Record<string, unknown>>
     }
@@ -322,7 +330,7 @@ describe("interactive /relay pair form", () => {
 
     await handlePairReply(answer("frm_2", { target: "channel" }), h.replies)
 
-    const id = JSON.parse(String(h.calls[2]?.init.body)) as { title: string; fields: Array<Record<string, unknown>> }
+    const id = h.formApi.create.mock.calls[2]?.[0] as { title: string; fields: Array<Record<string, unknown>> }
     expect(id.title).toBe("Discord channel ID")
     expect(id.fields[0]).toMatchObject({ key: "id", type: "string", required: true })
 
@@ -347,7 +355,7 @@ describe("interactive /relay pair form", () => {
     await handlePairReply(answer("frm_1", { provider: "discord" }), h.replies)
     await handlePairReply(answer("frm_2", { target: "dm" }), h.replies)
 
-    const id = JSON.parse(String(h.calls[2]?.init.body)) as { title: string }
+    const id = h.formApi.create.mock.calls[2]?.[0] as { title: string }
     expect(id.title).toBe("Discord user ID")
 
     await handlePairReply(answer("frm_3", { id: "u1" }), h.replies)
@@ -434,10 +442,12 @@ describe("interactive /relay pair form", () => {
     const h = await harness({ target: "491234567890" })
 
     expect(await h.run("/relay pair whatsapp", SESSION)).toContain("whatsapp pairing code: ABCD1234")
+    expect(h.formApi.create).not.toHaveBeenCalled()
     expect(h.calls).toHaveLength(0)
 
     const listing = await harness()
     expect(await listing.run("/relay pair")).toContain("usage: /relay pair")
+    expect(listing.formApi.create).not.toHaveBeenCalled()
     expect(listing.calls).toHaveLength(0)
   })
 

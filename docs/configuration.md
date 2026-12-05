@@ -215,37 +215,33 @@ summarising on. An ID the host does not report is refused, but it does not have 
 the exact ID wins first, then an ID that differs only by a trailing variant (`muse-spark-1.3-contributor`
 finds `muse-spark-1.3`), then a unique prefix/contains match. Several candidates are refused with
 their names instead of guessed. The running plugin picks the change up on the next notification, no
-restart.
+restart. The host's model list is asked for when it is needed, not frozen at startup: the plugin
+loads in the background, so a list that was empty while OpenCode was still starting is asked for
+again instead of leaving AI summarising dead until the next restart.
 
 Replying to a pending permission or form prompt answers it: `once`/`yes` grants once,
 `always` grants for the session, anything else rejects. Permissions go through
-`ctx.permission.reply`; forms use the local OpenCode server because the plugin Context exposes
-no form API. The routes come from `@opencode/protocol`:
-`GET /api/session/{sessionID}/form/{formID}` for the fields,
-`POST .../reply` with `{ answer: Record<string, string | number | boolean | string[]> }`, and
-`DELETE .../{formID}` to cancel. The server URL is discovered at reply time, never assumed:
-`OPENCODE_SERVER_URL` from the environment wins; otherwise the registration file the server itself
-writes (`XDG_STATE_HOME` or `~/.local/state`, then `opencode/service.json`) supplies the live
-ephemeral URL and its password; only when that file is missing or stale are `127.0.0.1:4096` and
-`127.0.0.1:28894` probed, one second each, in parallel. If nothing answers, the chat reply tells you
-to set `OPENCODE_SERVER_URL`.
+`ctx.permission.reply`; forms go through the host's form API (`ctx.session.form`): `get` reads the
+fields, `reply` answers with `{ answer: Record<string, string | number | boolean | string[]> }` and
+`cancel` kills the form. The plugin host owns the connection to the OpenCode server, so the relay
+speaks no HTTP to it: no server URL, no port probe and no password are needed any more.
 
 The question message carries every field and its options in the form's own order (hidden fields and
 `external` links are skipped), because the answer is typed text on both transports. One field takes
 the whole reply; for a select, an option letter (`a`), label or value works. Text that matches no
-option is still accepted and sent as typed — the server takes a string — and `Other: <text>` forces
+option is still accepted and sent as typed — the host takes a string — and `Other: <text>` forces
 that even when the text looks like an option. Several fields take
 `1: <answer>` lines (or `<key>: <answer>`), and `cancel` cancels the form. The reply is coerced to
 each field's type (`string`, `number`, `integer`, `boolean`, `multiselect`); a boolean or a number is
 the only place typed prose is refused, and the reply then says so and shows how to retry. A rejected
-answer or a failed HTTP call is reported in chat and leaves the form pending; an answer that arrives
+answer or a failed call is reported in chat and leaves the form pending; an answer that arrives
 after the 15-minute window is reported as expired instead of being forwarded into the session as a
 prompt. A reply that quotes the notification anchors to that exact prompt, so two pending forms cannot
 be answered out of order.
 
 A form answered or cancelled elsewhere (the TUI, another chat) settles its pending prompt at once
 (`form.replied` / `form.cancelled` are both watched). If an answer still lands on a dead form, the
-server's 404 is turned into one line — "already answered or cancelled elsewhere; ask the agent to
+host's 404 is turned into one line — "already answered or cancelled elsewhere; ask the agent to
 raise it again" — and the pending prompt is dropped instead of being retried.
 
 `/relay unpair whatsapp` logs the device out server-side (`sock.logout()`), deletes
