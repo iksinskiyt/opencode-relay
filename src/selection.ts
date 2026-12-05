@@ -6,6 +6,14 @@ export const SELECTED_FILE = "selected.json"
 /** Last `/relay sessions` listing, so a number means the same thing in both hosts. */
 export const SESSIONS_FILE = "sessions.json"
 
+/** `manual` is a `/relay select`; `auto` is the session behind the last delivered message. */
+export type SelectionSource = "auto" | "manual"
+
+export interface Selection {
+  readonly sessionID: string
+  readonly source: SelectionSource
+}
+
 export interface ListedSession {
   readonly id?: string | undefined
   readonly title?: string | undefined
@@ -16,16 +24,33 @@ export function authStateDir(configPath: string): string {
   return join(dirname(configPath), "auth-state")
 }
 
-/** The last `/relay select`, from disk; a missing or unreadable file means "nothing selected". */
-export async function loadSelected(configPath: string): Promise<string | undefined> {
+/** The last selection with its origin, from disk; missing, unreadable or empty means none. */
+export async function loadSelection(configPath: string): Promise<Selection | undefined> {
   const raw = await readJson(configPath, SELECTED_FILE)
   if (typeof raw !== "object" || raw === null) return undefined
-  const { sessionID } = raw as { sessionID?: unknown }
-  return typeof sessionID === "string" && sessionID !== "" ? sessionID : undefined
+  const { sessionID, source } = raw as { sessionID?: unknown; source?: unknown }
+  if (typeof sessionID !== "string" || sessionID === "") return undefined
+  // files written before the marker existed are a manual pick
+  return { sessionID, source: source === "auto" ? "auto" : "manual" }
 }
 
-export async function saveSelected(configPath: string, sessionID: string): Promise<void> {
-  await writeJsonAtomic(configPath, SELECTED_FILE, { sessionID, at: Date.now() })
+/** The last selection, from disk; a missing or unreadable file means "nothing selected". */
+export async function loadSelected(configPath: string): Promise<string | undefined> {
+  return (await loadSelection(configPath))?.sessionID
+}
+
+/** Records a pick; the source tells `/relay status` whether the user or the traffic chose it. */
+export async function saveSelected(
+  configPath: string,
+  sessionID: string,
+  source: SelectionSource = "manual",
+): Promise<void> {
+  await writeJsonAtomic(configPath, SELECTED_FILE, { sessionID, source, at: Date.now() })
+}
+
+/** Follows the session behind the last delivered message; `/relay select` wins until the next one. */
+export async function autoSelect(configPath: string, sessionID: string): Promise<void> {
+  await saveSelected(configPath, sessionID, "auto")
 }
 
 /** Sessions the last listing printed, in its order; undefined when there is no usable file. */

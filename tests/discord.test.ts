@@ -592,6 +592,8 @@ describe("createTransports discord routing", () => {
     expect(reason).toContain("polling")
     expect(reason).toContain("4014")
     expect(reason).toContain("MESSAGE_CONTENT")
+    // an interaction arrives over the gateway only, so the status says what cannot be answered
+    expect(reason).toContain("slash commands need the gateway")
     await relay.stop()
   })
 
@@ -792,14 +794,23 @@ describe("discordProvider gateway", () => {
     overrides: {
       buttons?: boolean
       allowSender?: (senderID: string) => boolean
-      onInbound?: (message: InboundMessage) => string | undefined
+      onInbound?: (message: InboundMessage) => string | undefined | Promise<string | undefined>
+      interactionDeadlineMs?: number
+      /** Answer the interaction callback with an error, as a lost ack would. */
+      failCallbacks?: boolean
     } = {},
   ) => {
     const calls: Array<{ url: string; init: RequestInit }> = []
     const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
       calls.push({ url: String(url), init: init ?? {} })
       if (init?.method === "PUT") return new Response("[]", { status: 200 })
-      if (String(url).includes("/interactions/")) return new Response(null, { status: 204 })
+      // the registration lists first: an array keeps it on the create path without a PUT
+      if (init?.method === "GET" && String(url).endsWith("/commands")) return new Response("[]", { status: 200 })
+      if (String(url).includes("/interactions/")) {
+        return overrides.failCallbacks === true
+          ? new Response("unknown interaction", { status: 404 })
+          : new Response(null, { status: 204 })
+      }
       return new Response(JSON.stringify({ id: "msg_1" }), { status: 200 })
     }) as typeof fetch
     const { log } = capture()
@@ -810,7 +821,11 @@ describe("discordProvider gateway", () => {
       dest: { channelID: "42" },
       log,
       fetchImpl,
-      gateway: { socket: socket.factory, backoff: () => 60_000 },
+      gateway: {
+        socket: socket.factory,
+        backoff: () => 60_000,
+        ...(overrides.interactionDeadlineMs === undefined ? {} : { interactionDeadlineMs: overrides.interactionDeadlineMs }),
+      },
       ...(overrides.buttons === undefined ? {} : { buttons: overrides.buttons }),
       ...(overrides.allowSender === undefined ? {} : { allowSender: overrides.allowSender }),
       onInbound: (message) => {
@@ -823,10 +838,20 @@ describe("discordProvider gateway", () => {
       calls,
       inbound,
       socket,
-      puts: () => calls.filter((call) => call.init.method === "PUT"),
+      // registration now creates when the command is missing: count either write
+      puts: () =>
+        calls.filter(
+          (call) =>
+            call.init.method === "PUT" ||
+            (call.init.method === "POST" && call.url.endsWith("/commands")),
+        ),
       callbacks: () => calls.filter((call) => String(call.url).includes("/callback")),
       edits: () => calls.filter((call) => call.init.method === "PATCH"),
-      gets: () => calls.filter((call) => call.init.method === undefined),
+      // start-up command registration also GETs the app id: it is not inbound polling
+      gets: () =>
+        calls.filter(
+          (call) => call.init.method === undefined && !String(call.url).includes("/oauth2/applications/@me"),
+        ),
     }
   }
 
@@ -997,6 +1022,61 @@ describe("discordProvider gateway", () => {
 
     expect(test.callbacks()).toHaveLength(1)
     expect(String(JSON.parse(String(test.edits()[0]?.init.body)).content)).toBe("relay: boom")
+    await test.provider.stop?.()
+  })
+
+  it("reads a real nested slash payload and answers it", async () => {
+    const test = harness({ onInbound: () => "provider: discord" })
+    await test.provider.start?.()
+    test.socket.last().open()
+    await flush()
+
+    // the shape Discord actually sends: /relay on top, the subcommand in the first option
+    test.socket.last().emit({
+      op: 0,
+      s: 2,
+      t: "INTERACTION_CREATE",
+      d: { ...command("relay"), data: { name: "relay", options: [{ name: "status", type: 1, options: [] }] } },
+    })
+    await flush()
+
+    expect(test.inbound.map((message) => message.text)).toEqual(["/relay status"])
+    expect(String(JSON.parse(String(test.edits()[0]?.init.body)).content)).toBe("provider: discord")
+    await test.provider.stop?.()
+  })
+
+  it("answers within the deadline when the handler never resolves", async () => {
+    const test = harness({ interactionDeadlineMs: 20, onInbound: () => new Promise<string>(() => {}) })
+    await test.provider.start?.()
+    test.socket.last().open()
+    await flush()
+
+    test.socket.last().emit({ op: 0, s: 2, t: "INTERACTION_CREATE", d: command("status") })
+    await new Promise((resolve) => setTimeout(resolve, 80))
+
+    expect(test.callbacks()).toHaveLength(1)
+    const edit = test.edits()[0]
+    expect(edit?.url).toContain("/webhooks/app1/itok/messages/@original")
+    expect(String(JSON.parse(String(edit?.init.body)).content)).toContain("timed out after 20ms")
+    await test.provider.stop?.()
+  })
+
+  it("answers through the interaction callback when the deferral never landed", async () => {
+    const test = harness({ failCallbacks: true, onInbound: () => "still answered" })
+    await test.provider.start?.()
+    test.socket.last().open()
+    await flush()
+
+    test.socket.last().emit({ op: 0, s: 2, t: "INTERACTION_CREATE", d: command("status") })
+    await flush()
+
+    // the @original edit would 404 on a reply that was never deferred: answer in place instead
+    expect(test.edits()).toEqual([])
+    const direct = test.callbacks().at(-1)
+    expect(JSON.parse(String(direct?.init.body))).toEqual({
+      type: 4,
+      data: { content: "still answered", flags: 64 },
+    })
     await test.provider.stop?.()
   })
 

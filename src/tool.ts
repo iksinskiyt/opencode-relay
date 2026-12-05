@@ -80,7 +80,7 @@ export function createRelayTool(deps: RelayToolDeps): Info {
   return {
     name: "relay",
     description:
-      'Run a relay command and return its answer: the same /relay subcommands the user types (status, sessions, select, notifications, model, pair, unpair, invite, group, send, help). Use it for any relay request, with or without a leading slash: "relay status", "/relay sessions", "pair whatsapp", "is the relay up", "which session is selected". Call this tool instead of exploring the repo, grepping for relay code or running shell commands to find relay state: the live transport, gateway and pairing state exists only inside the plugin, so this tool is the only answer. `command` is the words after "relay", e.g. "status" or "pair whatsapp".',
+      'Run a relay command and return its answer: the same /relay subcommands the user types (status, sessions, select, inspect, notifications, model, pair, unpair, invite, group, send, help). Use it for any relay request, with or without a leading slash: "relay status", "/relay sessions", "pair whatsapp", "is the relay up", "which session is selected". Call this tool instead of exploring the repo, grepping for relay code or running shell commands to find relay state: the live transport, gateway and pairing state exists only inside the plugin, so this tool is the only answer. `command` is the words after "relay", e.g. "status" or "pair whatsapp".',
     input: COMMAND_INPUT,
     execute: async (input, context) => {
       const { command } = (input ?? {}) as { command?: unknown }

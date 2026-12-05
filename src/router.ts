@@ -4,7 +4,7 @@ import type { ModelRef } from "./ai.js"
 import { setWhatsappTarget, type Config } from "./config.js"
 import type { DedupeStore, ContentGuard } from "./dedupe.js"
 import { discordToken } from "./env.js"
-import type { Envelope, InboundMessage, Provider, TransportStatus } from "./envelope.js"
+import type { Category, Envelope, InboundMessage, Provider, TransportStatus } from "./envelope.js"
 import { withFinalNewline } from "./envelope.js"
 import {
   handleInbound,
@@ -19,9 +19,16 @@ import { discordProvider } from "./providers/discord.js"
 import { closeHint, type GatewayClose, type GatewaySocket } from "./providers/discord-gateway.js"
 import { mockProvider } from "./providers/mock.js"
 import { WhatsAppProvider } from "./providers/whatsapp.js"
+import { autoSelect } from "./selection.js"
 
 /** Name of the group `/relay group` creates: reused, never duplicated. */
 export const RELAY_GROUP = "Relay"
+
+/**
+ * The last real traffic decides where inbound prompts go: passes, questions and permission
+ * prompts. Pairing notices, errors and session lifecycle stay off it.
+ */
+const AUTO_SELECT: ReadonlySet<Category> = new Set(["passCompleted", "questions", "permissions"])
 
 export interface ProviderDeps {
   /** Durable state root; WhatsApp auth goes to `<dataDir>/whatsapp`. */
@@ -54,6 +61,8 @@ export interface ProviderDeps {
   discordBackoff?: (attempt: number) => number
   /** `/relay send` and the outbox: sends one image to every live transport, answers with the text to reply. */
   sendImage?: (input: { path: string; caption?: string }) => Promise<string>
+  /** `/relay inspect`: recent turns of one session (`ctx.session.context`). */
+  inspect?: (input: { sessionID: string }) => Promise<string>
 }
 
 const digitsOf = (value: string): string => value.replace(/\D/g, "")
@@ -171,6 +180,7 @@ export async function createTransports(
           ...(prompt === undefined ? {} : { prompt }),
           ...(groupWhatsApp === undefined ? {} : { group: groupWhatsApp }),
           ...(deps.sendImage === undefined ? {} : { image: deps.sendImage }),
+          ...(deps.inspect === undefined ? {} : { inspect: deps.inspect }),
         })
 
   const candidates: Candidate[] = []
@@ -236,7 +246,9 @@ export async function createTransports(
           ...(deps.discordBackoff === undefined ? {} : { backoff: deps.discordBackoff }),
           onMode: (mode, close) => {
             path.inbound = mode
-            if (close !== undefined) path.close = close
+            // a live gateway clears the old close, so the status line never shows a stale reason
+            if (close === undefined) delete path.close
+            else path.close = close
           },
         },
       })
@@ -246,9 +258,12 @@ export async function createTransports(
           name: "discord",
           state: "live",
           get reason() {
-            // polling with a close recorded says why: "gateway closed 4014 ... enable MESSAGE_CONTENT"
-            if (path.close === undefined) return path.inbound
-            return `${path.inbound}, gateway closed ${closeHint(path.close)}`
+            // polling with a close recorded says why, and what stops working meanwhile:
+            // "polling, gateway down: 4014 ... enable MESSAGE_CONTENT; slash commands need the gateway"
+            if (path.inbound === "gateway") return "gateway"
+            if (path.close === undefined) return "polling"
+            const hint = closeHint(path.close)
+            return `polling, gateway down: ${hint}; slash commands need the gateway, typed messages still work`
           },
         },
         provider,
@@ -258,6 +273,19 @@ export async function createTransports(
 
   statuses = candidates.map((candidate) => candidate.status)
   const dataDir = deps.dataDir ?? "auth-state"
+
+  /** The session behind the last real delivery becomes the active one, persisted for the other host. */
+  const remember = async (envelope: Envelope): Promise<void> => {
+    const sessionID = envelope.sessionID
+    if (sessionID === undefined || !AUTO_SELECT.has(envelope.category)) return
+    selected.sessionID = sessionID
+    try {
+      await autoSelect(configPath ?? "config.json", sessionID)
+    } catch (error) {
+      // a selection that cannot be saved only costs the next host the memory value
+      log.warn({ error, sessionID }, "auto session selection could not be saved")
+    }
+  }
   const transports: LiveTransport[] = []
   for (const candidate of candidates) {
     if (candidate.provider === undefined) continue
@@ -308,7 +336,11 @@ export async function createTransports(
           }
         }),
       )
-      return outcomes.filter((item) => item !== undefined)
+      const delivered = outcomes.filter((item) => item !== undefined)
+      // the session that produced the last real message becomes the active one: a reply from the
+      // phone then lands where the operator is looking, without a manual /relay select
+      if (delivered.length > 0) await remember(envelope)
+      return delivered
     },
 
     async drain(now = Date.now()) {
@@ -338,7 +370,9 @@ export async function createTransports(
           }
         }),
       )
-      return outcomes.flat()
+      const delivered = outcomes.flat()
+      for (const item of delivered) await remember(item.envelope)
+      return delivered
     },
 
     async poll() {

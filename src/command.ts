@@ -31,6 +31,8 @@ export interface CommandDeps {
   fetchImpl?: typeof fetch
   /** `/relay send`: posts one image to every live transport. */
   image?: (input: { path: string; caption?: string }) => Promise<string>
+  /** `/relay inspect`: recent turns of any session (`ctx.session.context`). */
+  inspect?: (input: { sessionID: string }) => Promise<string>
   /** Where the answer goes: the invoking session. */
   reply: (message: RelayReply) => Promise<void>
 }

@@ -3,6 +3,7 @@ import { join } from "node:path"
 import type { Logger } from "pino"
 import type { BatchState, PendingBatch } from "./batching.js"
 import { CATEGORIES, type Category, type Envelope } from "./envelope.js"
+import { tmpPath } from "./paths.js"
 
 export const BATCH_FILE = "batches.json"
 
@@ -40,8 +41,9 @@ export function createBatchWriter(dir: string, log: Logger, throttleMs = 1_000):
       .then(
         async () => {
           await mkdir(dir, { recursive: true })
-          await writeFile(`${file}.tmp`, `${JSON.stringify(state, null, 2)}\n`, "utf8")
-          await rename(`${file}.tmp`, file)
+          const tmp = tmpPath(file)
+          await writeFile(tmp, `${JSON.stringify(state, null, 2)}\n`, "utf8")
+          await rename(tmp, file)
         },
         async () => undefined,
       )

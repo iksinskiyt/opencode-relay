@@ -84,11 +84,18 @@ const json = (body: unknown, status = 200): Response =>
 const fakeDiscord = (...responses: Response[]) => {
   const calls: Call[] = []
   const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input)
+    const method = init?.method ?? "GET"
     calls.push({
-      url: String(input),
-      method: init?.method ?? "GET",
+      url,
+      method,
       body: typeof init?.body === "string" ? JSON.parse(init.body) : undefined,
     })
+    // command registration runs in the background at start: it must not eat a queued send/poll answer
+    if (method === "PUT" || (method === "POST" && url.endsWith("/commands"))) return json({ id: "app1" })
+    if (method === "GET" && (url.endsWith("/oauth2/applications/@me") || url.endsWith("/commands"))) {
+      return url.endsWith("/commands") ? json([]) : json({ id: "app1" })
+    }
     return responses.shift() ?? json({ id: "d1" })
   }) as typeof fetch
   return { calls, fetchImpl }
@@ -120,7 +127,7 @@ describe("multi-transport relay", () => {
     expect(delivered.map((item) => item.transport.name).sort()).toEqual(["discord", "whatsapp"])
     // every outbound text ends with a blank line, separating reports
     expect(socket.sendMessage).toHaveBeenCalledWith("me@s.whatsapp.net", { text: "hi\n\n" })
-    const post = calls.find((call) => call.method === "POST")
+    const post = calls.find((call) => call.method === "POST" && call.url.endsWith("/messages"))
     expect(post?.url).toBe("https://discord.com/api/v10/channels/42/messages")
     expect(post?.body).toEqual({ content: "hi\n\n" })
     await relay.stop()
@@ -169,7 +176,7 @@ describe("multi-transport relay", () => {
     await relay.poll()
     await relay.poll()
 
-    const post = calls.find((call) => call.method === "POST")
+    const post = calls.find((call) => call.method === "POST" && call.url.endsWith("/messages"))
     const text = (post?.body as { content?: string } | undefined)?.content ?? ""
     // the answer came from the Discord transport while WhatsApp was also live
     expect(text).toContain("provider: discord")
@@ -223,7 +230,7 @@ describe("multi-transport relay", () => {
     await guard.commit("discord", envelope("hi\n\n"))
     const retried = await relay.drain(Date.now() + 60_000)
 
-    expect(calls.filter((call) => call.method === "POST")).toHaveLength(1)
+    expect(calls.filter((call) => call.method === "POST" && call.url.endsWith("/messages"))).toHaveLength(1)
     expect(retried.map((item) => item.transport.name)).toEqual(["discord"])
     const discord = relay.transports.find((transport) => transport.name === "discord")
     expect(discord?.retry.pending()).toHaveLength(0)
@@ -246,7 +253,7 @@ describe("multi-transport relay", () => {
     // one flush wins the claim on each transport; the other is a duplicate, not a second send
     expect([...firstFlush, ...secondFlush]).toHaveLength(2)
     expect(socket.sendMessage).toHaveBeenCalledTimes(1)
-    expect(calls.filter((call) => call.method === "POST")).toHaveLength(1)
+    expect(calls.filter((call) => call.method === "POST" && call.url.endsWith("/messages"))).toHaveLength(1)
     await relay.stop()
   })
 

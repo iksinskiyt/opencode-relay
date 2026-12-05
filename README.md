@@ -27,6 +27,8 @@ That first line is the point: one chat can carry several sessions, and every mes
   interrupts and (opt-in) session starts — with the assistant's own response text, in full.
 - **Two-way answers**: a form question or permission prompt arrives in chat; reply `1: main`, `a`,
   `always`, or plain free text and it lands in the session. The TUI and the phone share one state.
+- **Reply to retarget**: quote-reply to any notification and your message goes to the session that
+  produced it - and that session becomes the target for what you type next (WhatsApp and Discord).
 - **Both transports at once**: WhatsApp (self-chat or a dedicated group) and Discord (channel or DM),
   each with its own retry queue. One failing never blocks the other.
 - **Sessions on demand**: `/relay sessions`, `/relay select`, then just type - the message is
@@ -80,6 +82,7 @@ native slash command with descriptions, required flags and choices.
 | `/relay status` | provider, transports, preset, mode, enabled categories, pending batches |
 | `/relay sessions` | recent sessions as a numbered list |
 | `/relay select <number\|sessionID>` | session that prompts and answers go to |
+| `/relay inspect <number\|sessionID>` | recent turns of a session, including a subagent's silent ones |
 | `/relay notifications [category on\|off] [mode immediate\|batch\|final_only] [preset all\|important\|completion]` | what notifies, and how it is delivered |
 | `/relay model [providerID modelID]` | model that writes the `summary:` line |
 | `/relay pair [whatsapp\|discord]` | link a transport through a form |

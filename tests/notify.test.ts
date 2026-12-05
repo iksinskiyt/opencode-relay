@@ -55,7 +55,6 @@ describe("notify reducer", () => {
       ["session.step.ended", "finished a pass"],
       ["session.idle", "finished its task"],
       ["form.created", "has a question"],
-      ["permission.asked", "needs your permission"],
       ["session.execution.failed", "hit an error"],
       ["session.step.failed", "hit an error"],
       ["session.created", "started"],
@@ -120,9 +119,42 @@ describe("notify reducer", () => {
       { type: "permission.asked", data: { id: "per_1", sessionID: "ses_2", action: "bash: rm -rf dist" } },
       config,
     )
-    expect(permission?.text).toBe("bash: rm -rf dist")
+    expect(permission?.text).toBe(
+      'Session ses_2 needs your permission\nAction: bash: rm -rf dist\nreply "once", "always" or "reject"',
+    )
     expect(permission?.sessionID).toBe("ses_2")
     expect(permission?.interaction).toEqual({ type: "permission", permissionID: "per_1" })
+  })
+
+  it("names every resource a permission wants, so a folder grant is visible", () => {
+    const envelope = reduce(
+      {
+        type: "permission.asked",
+        data: {
+          id: "per_1",
+          sessionID: "ses_1",
+          action: "read",
+          resources: ["F:\\shots", "F:\\shots\\screen.png", 42, ""],
+        },
+      },
+      config,
+    )
+
+    expect(envelope?.text).toBe(
+      'Session ses_1 needs your permission\nAction: read\nResource: F:\\shots\nResource: F:\\shots\\screen.png\nreply "once", "always" or "reject"',
+    )
+  })
+
+  it("reports a permission decided elsewhere, so the chat sees the answer", () => {
+    const envelope = reduce(
+      { type: "permission.replied", data: { sessionID: "ses_1", requestID: "per_1", reply: "always" } },
+      config,
+    )
+
+    expect(envelope?.category).toBe("message")
+    expect(envelope?.text).toBe("Session ses_1 permission decided: always")
+    // the decision is not answerable: no interaction may be recorded for it
+    expect(envelope?.interaction).toBeUndefined()
   })
 
   it("relays every field and its options in the form's own order", () => {

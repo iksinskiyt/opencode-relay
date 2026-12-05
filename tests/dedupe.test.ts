@@ -123,4 +123,35 @@ describe("content guard", () => {
     now += 1_001
     expect(guard.claim("whatsapp", notice("finished a pass"))).toBe(true)
   })
+
+  it("lets only one of two guards over the same auth-state claim the content", async () => {
+    const dir = await tempDir()
+    const first = createContentGuard(await createDedupeStore(dir))
+    const second = createContentGuard(await createDedupeStore(dir))
+
+    // two hosts load the plugin and share one dedupe.json: the claim is on disk before the send
+    expect(first.claim("discord", notice("finished a pass"))).toBe(true)
+    expect(second.claim("discord", notice("finished a pass", "e2"))).toBe(false)
+  })
+
+  it("frees the claim to another instance when the send fails", async () => {
+    const dir = await tempDir()
+    const first = createContentGuard(await createDedupeStore(dir))
+    const second = createContentGuard(await createDedupeStore(dir))
+
+    expect(first.claim("discord", notice("finished a pass"))).toBe(true)
+    first.release("discord", notice("finished a pass"))
+    expect(second.claim("discord", notice("finished a pass", "e2"))).toBe(true)
+  })
+
+  it("sees a commit another instance made after this store loaded", async () => {
+    const dir = await tempDir()
+    const first = await createDedupeStore(dir)
+    const second = await createDedupeStore(dir)
+
+    await first.first("content:discord:x")
+    // the second store snapshotted an empty file at setup: the disk re-read is what saves it
+    expect(second.has("content:discord:x")).toBe(true)
+    expect(second.claim("content:discord:x")).toBe(false)
+  })
 })

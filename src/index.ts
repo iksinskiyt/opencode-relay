@@ -13,14 +13,19 @@ import type { Envelope } from "./envelope.js"
 import { loadImage } from "./image.js"
 import { createCorrelationStore } from "./interactions/correlation.js"
 import { relayCommand } from "./interactions/inbound.js"
-import { identity, notifiable, reduce, sessionIDOf, type RelayEvent } from "./notify.js"
+import { identity, notifiable, reduce, sessionIDOf, dispatched, recentActivity, type RelayEvent } from "./notify.js"
 import { createOutbox, OUTBOX } from "./outbox.js"
 import { handlePairReply, type PairingDeps } from "./pairing.js"
 import { pluginRoot, resolvePaths, withinRoots } from "./paths.js"
+import { gatewayState } from "./providers/discord.js"
+import { closeHint } from "./providers/discord-gateway.js"
 import { createTransports, type Delivered, type Relay, relayGroup } from "./router.js"
 import { createRelayTool, createTool } from "./tool.js"
 
-/** Housekeeping cadence: retries, expired prompts and the Discord inbound fallback poll. */
+/**
+ * Housekeeping cadence: retries, expired prompts and the Discord inbound fallback poll. While the
+ * gateway is down, an inbound answer can wait up to this long: polling is the only inbound path then.
+ */
 const TICK_MS = 15_000
 /** Session titles/parents kept in memory; a long-lived host can otherwise grow these forever. */
 const CACHE_LIMIT = 200
@@ -46,6 +51,12 @@ async function warnIfStale(log: Logger): Promise<void> {
 
 /** Transport names as the user knows them, for the `/relay send` and tool answers. */
 const LABELS: Readonly<Record<string, string>> = { whatsapp: "WhatsApp", discord: "Discord", mock: "the mock sink" }
+
+/**
+ * The live instance in this process. A host reload calls setup again while the old subscription and
+ * transports still run; without this the reload doubles every send.
+ */
+let active: (() => Promise<void>) | undefined
 
 /** Bounded LRU-ish cache write: re-insert on hit, evict the oldest key past the cap. */
 function remember<T>(cache: Map<string, T>, key: string, value: T): void {
@@ -85,6 +96,10 @@ export default Plugin.define({
 
     const dataDir = paths.dataDir
     const configPath = paths.configPath
+    // a reload in one process must tear the previous loop down, not leave two subscribers sending
+    const previous = active
+    active = undefined
+    if (previous !== undefined) await previous().catch(() => undefined)
     const selected: { sessionID?: string } = {}
     // archived:false is what "active" means here: a forwarded prompt must never land in a dead session
     const sessions = async () =>
@@ -109,6 +124,10 @@ export default Plugin.define({
       maxWaitMs: maxWaitSeconds * 1000,
     })
 
+    /** `/relay inspect`: a session's own recent turns, for a subagent the event gate keeps silent. */
+    const readActivity = async ({ sessionID }: { sessionID: string }): Promise<string> =>
+      recentActivity(await ctx.session.context({ sessionID } as never))
+
     /** One deps object for the chat command and the agent tool: both run the same subcommands. */
     const relayDeps: CommandDeps = {
       configPath,
@@ -132,6 +151,7 @@ export default Plugin.define({
         return relayGroup(target, configPath)
       },
       image: (input) => sendImageEnvelope(input),
+      inspect: readActivity,
       // shortcut: CommandDefinition.execute returns void, so the answer arrives as a session
       // message; switch to a returned content channel when the plugin API grows one
       reply: async (message) => {
@@ -164,9 +184,19 @@ export default Plugin.define({
       },
       // resolved on first use: the transports this fans out to are created by this very call
       sendImage: (input) => sendImageEnvelope(input),
+      inspect: readActivity,
     })
     // the registrations above are now live: attach what only exists once the transports are up
     relayDeps.transports = relay.statuses
+
+    // a gateway that failed before this run explains a polling-only transport at startup, not silently
+    const lastGateway = await gatewayState(dataDir)
+    if (lastGateway?.close !== undefined) {
+      log.warn(
+        { close: lastGateway.close, at: lastGateway.at, hint: closeHint(lastGateway.close) },
+        "last discord gateway close, see /relay status",
+      )
+    }
 
     let available: ModelRef[] = []
     try {
@@ -255,8 +285,15 @@ export default Plugin.define({
 
     /** Records what a prompt message was, so an inbound reply can be matched to it. */
     const record = async ({ transport, envelope, messageID }: Delivered): Promise<void> => {
+      if (typeof messageID !== "string") return
       const interaction = envelope.interaction
-      if (typeof messageID !== "string" || interaction === undefined) return
+      if (interaction === undefined) {
+        // a plain notification: remember its session so a quoted reply retargets there
+        if (envelope.sessionID !== undefined && envelope.sessionID !== "") {
+          await store.recordNotification(transport.name, messageID, envelope.sessionID)
+        }
+        return
+      }
       const destination = transport.provider.destination?.()
       if (destination === undefined) return
       await store.add({
@@ -282,13 +319,20 @@ export default Plugin.define({
     }
 
     const deliver = async (envelope: Envelope): Promise<Delivered[]> => {
+      const started = Date.now()
       // the header goes on at send time: the summariser cannot swallow it, and a retry keeps it.
       // A restored batch has no cached title, and the header is part of the content dedupe key.
       const title = envelope.sessionID === undefined ? undefined : await titleFor(envelope.sessionID)
+      const titled = Date.now()
       const message: Envelope = { ...envelope, text: `${identity(title)}\n${envelope.text}` }
       // relay.send fans out; a transport that fails is queued on its own queue and never blocks the rest
       const delivered = await relay.send(message)
       for (const item of delivered) await recordSafely(item)
+      // names the slow hop: title lookup vs transport send
+      log.debug(
+        { id: envelope.id, category: envelope.category, titleMs: titled - started, sendMs: Date.now() - titled },
+        "envelope delivered",
+      )
       return delivered
     }
 
@@ -379,6 +423,9 @@ export default Plugin.define({
 
     void (async () => {
       for await (const event of ctx.event.subscribe({ signal: controller.signal })) {
+        // the operator answered in the TUI or on another transport: every prompt for it is dead now,
+        // so the next free text in chat is a prompt again instead of a stale permission answer
+        if (event.type === "permission.replied") await store.settlePermission(event.data.requestID)
         if (event.type === "form.replied" || event.type === "form.cancelled") {
           if (event.type === "form.replied") {
             try {
@@ -402,6 +449,17 @@ export default Plugin.define({
           continue
         }
         const parentID = await parentOf(event)
+        // orchestratorOnly: a subagent's own events stay silent; its dispatch is the one notice to send
+        if (parentID !== null && parentID !== undefined) {
+          const notice = event.type === "session.created" ? dispatched(event, config, await titleFor(parentID)) : null
+          if (notice !== null) {
+            const out = batcher.push(notice, Date.now())
+            persist()
+            await send(out)
+            schedule()
+          }
+          continue
+        }
         if (!notifiable(event, config, parentID)) continue
         const envelope = reduce(event, config, await titleOf(event), parentID)
         if (envelope === null) continue
@@ -414,13 +472,17 @@ export default Plugin.define({
       if (!controller.signal.aborted) log.error({ error }, "event stream failed")
     })
 
-    return async () => {
+    const cleanup = async (): Promise<void> => {
       controller.abort()
       if (timer !== undefined) clearTimeout(timer)
       clearInterval(interval)
       await batches.stop()
       await dedupe.stop()
       await relay.stop()
+      // a late call from a replaced instance must not clear the instance that replaced it
+      if (active === cleanup) active = undefined
     }
+    active = cleanup
+    return cleanup
   },
 })

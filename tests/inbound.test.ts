@@ -8,7 +8,7 @@ import type { InboundMessage } from "../src/envelope.js"
 import { createCorrelationStore, type PendingInput } from "../src/interactions/correlation.js"
 import { type Decision, type GroupResult, handleInbound, type InboundDeps } from "../src/interactions/inbound.js"
 import { getPreferences } from "../src/preferences.js"
-import { loadListing, saveListing, saveSelected } from "../src/selection.js"
+import { loadListing, loadSelection, saveListing, saveSelected } from "../src/selection.js"
 
 const SERVER = "http://127.0.0.1:4096"
 
@@ -359,6 +359,30 @@ describe("handleInbound", () => {
     expect(d.store.get("msg-1")?.status).toBe("resolved")
   })
 
+  it("settles every mirrored prompt of a permission, so the next message forwards again", async () => {
+    const { fetchImpl } = recorder([])
+    const host = recorder2()
+    const chat = recorder3()
+    const d = {
+      ...(await deps(fetchImpl)),
+      sessions: async () => [{ id: "ses_1", title: "first" }],
+      replyPermission: host.replyPermission,
+      prompt: chat.prompt,
+    }
+    await d.store.add(prompt({ type: "permission", formID: undefined, permissionID: "per_1" }))
+    await d.store.add(
+      prompt({ messageID: "msg-2", provider: "discord", type: "permission", formID: undefined, permissionID: "per_1" }),
+    )
+
+    expect(await handleInbound(message("yes"), d)).toContain("answered")
+    expect(d.store.get("msg-1")?.status).toBe("resolved")
+    expect(d.store.get("msg-2")?.status).toBe("resolved")
+
+    // the permission is gone from both transports: ordinary text is a prompt, not a stale answer
+    expect(await handleInbound(message("run the tests"), d)).toContain("sent to 'first'")
+    expect(chat.calls).toEqual([{ sessionID: "ses_1", text: "run the tests" }])
+  })
+
   it("treats an unclear permission answer as a reject", async () => {
     const { fetchImpl } = recorder([])
     const host = recorder2()
@@ -406,6 +430,46 @@ describe("handleInbound", () => {
     expect(await handleInbound(message("run the tests"), d)).toBe("🤖 Relay · *first*\nsent to 'first'")
     expect(host.calls).toEqual([{ sessionID: "ses_1", text: "run the tests" }])
     expect(calls).toHaveLength(0)
+  })
+
+  it("remembers a forwarded prompt as the auto-selected session", async () => {
+    const path = await configPath()
+    const { fetchImpl } = recorder([])
+    const host = recorder3()
+    const d = { ...(await deps(fetchImpl, path)), prompt: host.prompt }
+    d.selected.sessionID = "ses_2"
+
+    expect(await handleInbound(message("hello from the phone"), d)).toContain("sent to")
+
+    // the prompt traffic makes this the session the next answer belongs to, in both hosts
+    expect(await loadSelection(path)).toEqual({ sessionID: "ses_2", source: "auto" })
+  })
+
+  it("forwards a quoted reply to the session the notification came from and retargets selection", async () => {
+    const path = await configPath()
+    const { fetchImpl } = recorder([])
+    const host = recorder3()
+    const d = { ...(await deps(fetchImpl, path)), prompt: host.prompt }
+    await d.store.recordNotification("whatsapp", "wam-1", "ses_2")
+
+    const reply = await handleInbound(message("run the tests", "wam-1"), d)
+
+    expect(host.calls).toEqual([{ sessionID: "ses_2", text: "run the tests" }])
+    expect(reply).toContain("sent to")
+    expect(await loadSelection(path)).toEqual({ sessionID: "ses_2", source: "auto" })
+  })
+
+  it("falls back to the ordinary target when the quoted notification's session is gone", async () => {
+    const { fetchImpl } = recorder([])
+    const host = recorder3()
+    const d = { ...(await deps(fetchImpl)), prompt: host.prompt }
+    d.sessions = async () => [{ id: "ses_1", title: "first" }]
+    await d.store.recordNotification("whatsapp", "wam-2", "ses_gone")
+
+    const reply = await handleInbound(message("run the tests", "wam-2"), d)
+
+    expect(host.calls).toEqual([{ sessionID: "ses_1", text: "run the tests" }])
+    expect(reply).toContain("sent to 'first'")
   })
 
   it("sends to the selected session even when several are active", async () => {

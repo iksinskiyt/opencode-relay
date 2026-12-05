@@ -32,8 +32,31 @@ describe("PassBatcher", () => {
     const flushed = batcher.tick(1500)
     expect(flushed).toHaveLength(1)
     expect(flushed[0]?.id).toBe("a")
-    expect(flushed[0]?.text).toBe("a\nb")
+    expect(flushed[0]?.text).toBe("2 passes since last update\n- a\n- b")
     expect(batcher.tick(1500)).toEqual([])
+  })
+
+  it("digests many passes into one short deduped message", () => {
+    const batcher = create()
+    batcher.push(pass("a", "Session s1 finished a pass\n\nwrote the parser"), 0)
+    batcher.push(pass("b", "Session s1 finished a pass\n\nran the parser tests"), 10)
+    batcher.push(pass("c", "Session s1 finished a pass\n\nrebuilt dist"), 20)
+    const flushed = batcher.flush()
+    expect(flushed).toHaveLength(1)
+    // the repeated session line survives once; each pass still contributes its own content
+    expect(flushed[0]?.text.split("\n")).toEqual([
+      "3 passes since last update",
+      "- Session s1 finished a pass",
+      "- ran the parser tests",
+      "- rebuilt dist",
+    ])
+  })
+
+  it("keeps the full text of a single-pass batch", () => {
+    const batcher = create()
+    batcher.push(pass("a", "Session s1 finished a pass\n\nthe whole answer"), 0)
+    const [flushed] = batcher.flush()
+    expect(flushed?.text).toBe("Session s1 finished a pass\n\nthe whole answer")
   })
 
   it("force-flushes at maxWait when passes keep resetting the debounce", () => {

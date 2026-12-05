@@ -1,7 +1,20 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises"
 import { join } from "node:path"
+import { tmpPath } from "../paths.js"
 
 export type InteractionType = "form" | "permission" | "pairing"
+
+/**
+ * One delivered notification: (transport, messageID) -> the session that produced it, so a reply
+ * quoting that message lands in the right session.
+ */
+export interface NotificationRecord {
+  readonly provider: string
+  readonly messageID: string
+  readonly sessionID: string
+  readonly createdAt: number
+  readonly expiresAt: number
+}
 
 /** One answer value, the shape `session.form.reply` accepts. */
 export type PartialAnswer = string | number | boolean | string[]
@@ -62,10 +75,25 @@ export interface CorrelationStore {
    * answer from chat cannot land on a dead form. Returns how many records it settled.
    */
   settleForm(formID: string): Promise<number>
+  /**
+   * Same for a permission answered elsewhere (the TUI, the Discord buttons): a permission is asked
+   * once and every transport it was mirrored to dies with it.
+   */
+  settlePermission(permissionID: string): Promise<number>
   list(): PendingInteraction[]
+  /**
+   * Remembers which session a delivered notification came from, keyed by the transport message ID,
+   * so a reply quoting it is forwarded there (and retargets the selection).
+   */
+  recordNotification(provider: string, messageID: string, sessionID: string, ttlMs?: number): Promise<void>
+  getNotification(messageID: string): NotificationRecord | undefined
 }
 
 export const DEFAULT_TTL_MS = 15 * 60 * 1000
+/** Quoted notifications may be answered much later than prompts: a day, capped, is enough. */
+const NOTIFICATION_TTL_MS = 24 * 60 * 60 * 1000
+const NOTIFICATION_CAP = 200
+const NOTIFICATION_FILE = "notifications.json"
 const RETENTION_MS = 60 * 60 * 1000
 /**
  * How long after expiry a missed answer is still called "expired". Longer would swallow ordinary
@@ -84,20 +112,46 @@ const load = async (file: string): Promise<Map<string, PendingInteraction>> => {
   }
 }
 
+const loadNotifications = async (file: string): Promise<Map<string, NotificationRecord>> => {
+  try {
+    const parsed = JSON.parse(await readFile(file, "utf8")) as NotificationRecord[]
+    return new Map(parsed.map((record) => [record.messageID, record]))
+  } catch {
+    return new Map()
+  }
+}
+
 export async function createCorrelationStore(
   dir = "auth-state",
   now: () => number = Date.now,
 ): Promise<CorrelationStore> {
   const file = join(dir, FILE)
   const records = await load(file)
+  const notificationFile = join(dir, NOTIFICATION_FILE)
+  const notifications = await loadNotifications(notificationFile)
   let queue: Promise<void> = Promise.resolve()
+  let notificationQueue: Promise<void> = Promise.resolve()
+
+  /** Same serialised tmp+rename pattern as prompts, in its own file so old state loads unchanged. */
+  const saveNotifications = (): Promise<void> => {
+    notificationQueue = notificationQueue.then(
+      async () => {
+        await mkdir(dir, { recursive: true })
+        const tmp = tmpPath(notificationFile)
+        await writeFile(tmp, `${JSON.stringify([...notifications.values()], null, 2)}\n`, "utf8")
+        await rename(tmp, notificationFile)
+      },
+      async () => undefined,
+    )
+    return notificationQueue
+  }
 
   // serialise writes so two concurrent mutations cannot fight over the temp file
   const save = (): Promise<void> => {
     queue = queue.then(
       async () => {
         await mkdir(dir, { recursive: true })
-        const tmp = `${file}.tmp`
+        const tmp = tmpPath(file)
         await writeFile(tmp, `${JSON.stringify([...records.values()], null, 2)}\n`, "utf8")
         await rename(tmp, file)
       },
@@ -125,6 +179,18 @@ export async function createCorrelationStore(
       }
     }
     return exact ?? sameChat
+  }
+
+  /** Resolves every pending record of one interaction, so no transport keeps it pending. */
+  const settle = async (matches: (record: PendingInteraction) => boolean): Promise<number> => {
+    let settled = 0
+    for (const record of records.values()) {
+      if (!matches(record) || record.status !== "pending") continue
+      record.status = "resolved"
+      settled++
+    }
+    if (settled > 0) await save()
+    return settled
   }
 
   return {
@@ -210,19 +276,45 @@ export async function createCorrelationStore(
     },
 
     async settleForm(formID) {
-      let settled = 0
-      for (const record of records.values()) {
-        if (record.formID !== formID || record.status !== "pending") continue
-        record.status = "resolved"
-        settled++
-      }
       // pairs are settled by the pair handler; this catches transport prompts answered elsewhere
-      if (settled > 0) await save()
-      return settled
+      return await settle((record) => record.formID === formID)
+    },
+
+    async settlePermission(permissionID) {
+      return await settle((record) => record.permissionID === permissionID)
     },
 
     list() {
       return [...records.values()]
+    },
+
+    async recordNotification(provider, messageID, sessionID, ttlMs = NOTIFICATION_TTL_MS) {
+      const at = now()
+      const existing = notifications.get(messageID)
+      if (existing !== undefined && existing.expiresAt > at) return
+      notifications.set(messageID, {
+        provider,
+        messageID,
+        sessionID,
+        createdAt: at,
+        expiresAt: at + ttlMs,
+      })
+      // bounded state: a busy day of passes must not grow the file forever
+      while (notifications.size > NOTIFICATION_CAP) {
+        let oldest: NotificationRecord | undefined
+        for (const record of notifications.values()) {
+          if (oldest === undefined || record.createdAt < oldest.createdAt) oldest = record
+        }
+        if (oldest === undefined) break
+        notifications.delete(oldest.messageID)
+      }
+      await saveNotifications()
+    },
+
+    getNotification(messageID) {
+      const record = notifications.get(messageID)
+      if (record === undefined) return undefined
+      return record.expiresAt > now() ? record : undefined
     },
   }
 }

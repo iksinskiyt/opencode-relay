@@ -4,7 +4,7 @@ import type { Logger } from "pino"
 import type { Destination, Envelope, InboundMessage, Provider, QuestionDetails } from "../envelope.js"
 import type { DedupeStore } from "../dedupe.js"
 import { DISCORD_MAX_IMAGE_BYTES, loadImage, type LoadedImage } from "../image.js"
-import { boundedFetch } from "../timeout.js"
+import { boundedFetch, withDeadline } from "../timeout.js"
 import {
   componentText,
   createDiscordGateway,
@@ -35,6 +35,10 @@ const CLOSE_FENCE = "\n```"
 const EPHEMERAL = 64
 /** DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE: acknowledged now, edited when the command answers. */
 const DEFERRED = 5
+/** Discord's client gives up on the initial response after 3s: the ack has to land inside it. */
+const ACK_DEADLINE_MS = 2_500
+/** A handler that never answers would leave the deferred reply spinning forever. */
+const COMMAND_DEADLINE_MS = 60_000
 
 /** The fields of a Discord message this relay reads. */
 export interface DiscordMessage {
@@ -212,6 +216,8 @@ export interface DiscordOptions {
     socket?: (url: string) => GatewaySocket
     /** Reconnect delay override; tests shorten it. */
     backoff?: (attempt: number) => number
+    /** How long a command handler may run before the answer becomes an error; tests shorten it. */
+    interactionDeadlineMs?: number
     /** Current inbound path, reported by `/relay status`; `close` is why it fell back to polling. */
     onMode?: (mode: "gateway" | "polling", close?: GatewayClose) => void
   }
@@ -337,6 +343,7 @@ export function discordProvider({
   let lastID: string | undefined
   let primed = false
   let gateway: DiscordGateway | undefined
+  const deadlineMs = gatewayOption?.interactionDeadlineMs ?? COMMAND_DEADLINE_MS
 
   /** Channel mode uses the id as given; DM mode opens once, then serves the cache and this promise. */
   const channel = (): Promise<string> => {
@@ -389,6 +396,7 @@ export function discordProvider({
 
   /** Shared by the poll and the gateway, so a redelivery on either path is answered once. */
   const accept = async (message: DiscordMessage, chatID: string): Promise<void> => {
+    const started = Date.now()
     const senderID = message.author?.id
     const text = (message.content ?? "").trim()
     // our own posts come from a bot account, and the bot cannot answer itself
@@ -411,6 +419,8 @@ export function discordProvider({
         ...(typeof quotedID === "string" && quotedID !== "" ? { quotedID } : {}),
       })
       if (typeof reply === "string" && reply !== "") await post(reply)
+      // names the slow hop: transport receipt -> handler -> answer posted
+      log.debug({ messageID: message.id, ms: Date.now() - started }, "discord message answered")
     } catch (error) {
       log.error({ error, messageID: message.id }, "discord inbound handling failed")
     }
@@ -431,17 +441,31 @@ export function discordProvider({
     await accept(message, chatID)
   }
 
-  /** Acknowledge first: a command can touch the network (sessions, models) past the 3s deadline. */
-  const deferInteraction = async (interaction: DiscordInteraction): Promise<void> => {
-    await fetchImpl(`${API}/interactions/${interaction.id}/${interaction.token}/callback`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ type: DEFERRED, data: { flags: EPHEMERAL } }),
-    }).catch((error: unknown) => log.warn({ error }, "discord interaction defer failed"))
+  /**
+   * Acknowledge first: a command can touch the network (sessions, models) past the 3s deadline.
+   * The ack itself is capped below that deadline, so a stalled request cannot eat the window.
+   */
+  const deferInteraction = async (interaction: DiscordInteraction): Promise<boolean> => {
+    try {
+      const response = await withDeadline(
+        fetchImpl(`${API}/interactions/${interaction.id}/${interaction.token}/callback`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ type: DEFERRED, data: { flags: EPHEMERAL } }),
+        }),
+        "discord interaction ack",
+        ACK_DEADLINE_MS,
+      )
+      return response.ok
+    } catch (error) {
+      log.warn({ error }, "discord interaction defer failed")
+      return false
+    }
   }
 
   /** Slash commands and button clicks are inbound text: same correlation, same handlers, same reply. */
   const interact = async (interaction: DiscordInteraction): Promise<void> => {
+    const started = Date.now()
     const senderID = interactionUserID(interaction)
     if (senderID === undefined || gateway === undefined) return
     // same gate as messages: an unlisted user cannot command, answer or prompt
@@ -449,26 +473,38 @@ export function discordProvider({
       log.warn({ senderID, interactionID: interaction.id }, "discord interaction rejected: sender is not paired")
       return
     }
-    await deferInteraction(interaction)
+    const deferred = await deferInteraction(interaction)
+    const deferredMs = Date.now() - started
     let reply: string
+    let handledMs = 0
     const text = interactionText(interaction) ?? questionAnswer(interaction) ?? componentText(interaction)
     if (text === undefined) {
       reply = DISCORD_USAGE
     } else {
+      const handling = Date.now()
       try {
-        reply =
-          (await onInbound?.({
+        const work = Promise.resolve(
+          onInbound?.({
             id: interaction.id,
             chatID: interaction.channel_id ?? resolved ?? "",
             senderID,
             text,
             selfChat: false,
-          })) ?? "done"
+          }),
+        )
+        // a host call that never resolves must not leave the answer unsent
+        reply = (await withDeadline(work, "discord command", deadlineMs)) ?? "done"
       } catch (error) {
         reply = `relay: ${(error as Error).message}`
       }
+      handledMs = Date.now() - handling
     }
-    await gateway.answer(interaction, splitMessage(reply))
+    await gateway.answer(interaction, splitMessage(reply), deferred)
+    // names the slow hop: ack -> handler -> answer edit (all three show up here)
+    log.debug(
+      { interactionID: interaction.id, ackMs: deferredMs, handleMs: handledMs, totalMs: Date.now() - started },
+      "discord interaction answered",
+    )
   }
 
   return {

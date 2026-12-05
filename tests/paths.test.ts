@@ -1,5 +1,5 @@
-import { mkdir, mkdtemp, writeFile } from "node:fs/promises"
-import { existsSync } from "node:fs"
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises"
+import { existsSync, symlinkSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
@@ -79,6 +79,24 @@ describe("resolvePaths", () => {
     expect(existsSync(join(root, "config.json"))).toBe(true)
   })
 
+  it("copies legacy state over a data dir that already has a config, keeping its own files", async () => {
+    const { env, home } = await dataEnv()
+    const { root, location } = await dirs({ plugin: true, location: false })
+    await mkdir(join(home, "auth-state"), { recursive: true })
+    await writeFile(join(home, "config.json"), '{"enabled":false}')
+    await writeFile(join(home, "auth-state", "interactions.json"), "[]")
+    // a leftover install from before the migration: its config is stale, but selected.json never
+    // reached the data dir, so the relay would forget the picked session
+    await mkdir(join(root, "auth-state"), { recursive: true })
+    await writeFile(join(root, "auth-state", "selected.json"), '{"sessionID":"ses_legacy"}')
+    await writeFile(join(root, "auth-state", "interactions.json"), '[{"messageID":"stale"}]')
+
+    expect(resolvePaths(location, root, env).source).toBe("data")
+    expect(existsSync(join(home, "auth-state", "selected.json"))).toBe(true)
+    // an existing file wins: the data dir's live records are not clobbered by the old copy
+    expect(await readFile(join(home, "auth-state", "interactions.json"), "utf8")).toBe("[]")
+  })
+
   it("migrates a config left in the session directory too", async () => {
     const { env, home } = await dataEnv()
     const { root, location } = await dirs({ plugin: false, location: true })
@@ -108,6 +126,50 @@ describe("resolvePaths", () => {
 
     expect(paths).toMatchObject({ source: "legacy", migrated: join(root, "config.json") })
     expect(existsSync(join(home, "config.json"))).toBe(true)
+  })
+
+  it("survives an install auth-state that is a junction onto the data dir", async () => {
+    const { env, home } = await dataEnv()
+    const { root, location } = await dirs({ plugin: true, location: false })
+    await mkdir(join(home, "auth-state"), { recursive: true })
+    await writeFile(join(home, "auth-state", "creds.json"), '{"me":"x"}')
+    // the layout that killed setup: the link and the data dir are one directory, so cpSync threw
+    symlinkSync(join(home, "auth-state"), join(root, "auth-state"), process.platform === "win32" ? "junction" : "dir")
+
+    const paths = resolvePaths(location, root, env)
+
+    expect(paths.source).toBe("legacy")
+    expect(await readFile(join(home, "auth-state", "creds.json"), "utf8")).toBe('{"me":"x"}')
+  })
+
+  it("skips legacy state that is the data dir itself", async () => {
+    const { env, home } = await dataEnv()
+    const { root } = await dirs({ plugin: true, location: false })
+    await mkdir(join(home, "auth-state"), { recursive: true })
+    await writeFile(join(home, "auth-state", "selected.json"), '{"sessionID":"ses_1"}')
+    await writeFile(join(home, "config.json"), '{"enabled":false}')
+
+    // a session whose directory is the data directory
+    const paths = resolvePaths(home, root, env)
+
+    expect(paths.source).toBe("data")
+    expect(await readFile(join(home, "auth-state", "selected.json"), "utf8")).toBe('{"sessionID":"ses_1"}')
+  })
+
+  it("skips legacy state that already sits inside the data dir", async () => {
+    const { env, home } = await dataEnv()
+    const { root } = await dirs({ plugin: true, location: false })
+    await mkdir(home, { recursive: true })
+    await writeFile(join(home, "config.json"), '{"enabled":false}')
+    const location = join(home, "auth-state")
+    await mkdir(join(location, "auth-state"), { recursive: true })
+    await writeFile(join(location, "auth-state", "nested.json"), "{}")
+
+    const paths = resolvePaths(location, root, env)
+
+    expect(paths.source).toBe("data")
+    // copying it up a level would plant a stale duplicate beside the live state
+    expect(existsSync(join(home, "auth-state", "nested.json"))).toBe(false)
   })
 })
 

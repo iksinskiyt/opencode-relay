@@ -3,6 +3,7 @@ import { join } from "node:path"
 import type { Logger } from "pino"
 import { isEnvelope } from "./batch-store.js"
 import type { Envelope } from "./envelope.js"
+import { tmpPath } from "./paths.js"
 
 export const MAX_ATTEMPTS = 3
 const MAX_ENTRIES = 100
@@ -70,7 +71,7 @@ export async function createRetryQueue(dir: string, name: string, log?: Logger):
     queue = queue.then(
       async () => {
         await mkdir(dir, { recursive: true })
-        const tmp = `${file}.tmp`
+        const tmp = tmpPath(file)
         await writeFile(tmp, `${JSON.stringify(entries, wire, 2)}\n`, "utf8")
         await rename(tmp, file)
       },

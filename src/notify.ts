@@ -38,6 +38,8 @@ const EVENT_CATEGORY: Readonly<Record<string, Category>> = {
   "session.idle": "taskCompleted",
   "form.created": "questions",
   "permission.asked": "permissions",
+  // the decision itself: whoever answered in the TUI deserves to see it in the relay chat too
+  "permission.replied": "message",
   "session.execution.failed": "errors",
   "session.step.failed": "errors",
   "session.created": "sessionStarted",
@@ -171,6 +173,24 @@ function formText(form: Record<string, unknown> | undefined, headline: string): 
 }
 
 /**
+ * A permission request: the action and the paths it wants. Without the resources a folder or file
+ * grant is invisible in chat — the operator is asked to approve something they cannot see.
+ */
+function permissionText(data: unknown, subject: string): string {
+  const action = field(data, "action")
+  const resources = record(data)?.["resources"]
+  const lines = [`${subject} needs your permission`]
+  if (action !== undefined) lines.push(`Action: ${action}`)
+  if (Array.isArray(resources)) {
+    for (const resource of resources) {
+      if (typeof resource === "string" && resource !== "") lines.push(`Resource: ${resource}`)
+    }
+  }
+  lines.push('reply "once", "always" or "reject"')
+  return lines.join("\n")
+}
+
+/**
  * First line of every notification: a linked device always renders its own sends on the right, so
  * the sending session has to be named in the text for one chat (or the relay group) to stay legible.
  */
@@ -212,7 +232,6 @@ export function reduce(
 ): Envelope | null {
   const category = EVENT_CATEGORY[event.type]
   if (category === undefined || !notifiable(event, config, parentID)) return null
-
   const form = record(record(event.data)?.["form"])
   const sessionID = sessionIDOf(event)
   const subject =
@@ -227,11 +246,15 @@ export function reduce(
     happened
   const content = contentOf(category, event.data)
   const text =
-    category === "questions"
-      ? formText(form, headline)
-      : content === undefined
-        ? headline
-        : `${headline}\n\n${content}`
+    event.type === "permission.replied"
+      ? `${subject} permission decided: ${field(event.data, "reply") ?? "unknown"}`
+      : category === "questions"
+        ? formText(form, headline)
+        : category === "permissions"
+          ? permissionText(event.data, subject)
+          : content === undefined
+            ? headline
+            : `${headline}\n\n${content}`
   const interaction = interactionOf(category, event.data, form)
   const question =
     category === "questions" ? questionOf(form, interaction?.type === "form" ? interaction.formID : undefined) : undefined
@@ -244,4 +267,59 @@ export function reduce(
     ...(interaction === undefined ? {} : { interaction }),
     ...(question === undefined ? {} : { question }),
   }
+}
+
+/**
+ * A spawned subagent, for `orchestratorOnly`: the child's own events stay silent, so its
+ * `session.created` (the parent and the child title are inline) is the one notice the operator
+ * needs. Sent as the parent's, so the identity header names the orchestrator.
+ */
+export function dispatched(event: RelayEvent, config: Config, title?: string): Envelope | null {
+  if (event.type !== "session.created" || !enabledFor(config, "sessionStarted")) return null
+  const parentID = field(event.data, "parentID")
+  const child = field(event.data, "sessionID")
+  if (parentID === undefined || child === undefined) return null
+  const childTitle = field(event.data, "title")
+  const subject = title !== undefined ? `Session '${title}'` : `Session ${parentID}`
+  return {
+    id: randomUUID(),
+    category: "sessionStarted",
+    text: `${subject} dispatched a subagent${childTitle === undefined ? "" : `: ${childTitle}`}\n\nits own steps stay quiet; /relay inspect ${child} reads them`,
+    createdAt: Date.now(),
+    sessionID: parentID,
+  }
+}
+
+/** Assistant content is a list of parts; only the text parts are the answer. */
+function assistantText(message: Record<string, unknown>): string | undefined {
+  if (!Array.isArray(message["content"])) return undefined
+  const text = message["content"]
+    .flatMap((part) => {
+      const item = record(part)
+      return item?.["type"] === "text" && typeof item["text"] === "string" ? [item["text"]] : []
+    })
+    .join("\n")
+    .trim()
+  return text === "" ? undefined : text
+}
+
+/**
+ * `/relay inspect`: the last turns of one session's context, the one thing orchestratorOnly hides.
+ * Only an explicit request reaches here, so a child's activity is never relayed on its own.
+ */
+export function recentActivity(messages: readonly unknown[], limit = 6): string {
+  const lines: string[] = []
+  for (const entry of messages) {
+    const message = record(entry)
+    if (message === undefined) continue
+    const type = message["type"]
+    let text: string | undefined
+    if (type === "assistant") text = assistantText(message)
+    else if (type === "user" || type === "synthetic") text = field(message, "text")
+    if (text === undefined) continue
+    const who = type === "assistant" ? "assistant" : "user"
+    lines.push(`${who}: ${text.replace(/\s+/g, " ").slice(0, 300)}`)
+  }
+  const recent = lines.slice(-limit)
+  return recent.length === 0 ? "no readable activity in this session" : recent.join("\n")
 }

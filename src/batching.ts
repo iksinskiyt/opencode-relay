@@ -15,6 +15,43 @@ export interface PendingBatch {
   readonly items: Envelope[]
 }
 
+/** A merged batch stays a digest: a count plus one short line per pass, never a wall of repeats. */
+const DIGEST_LIMIT = 1_500
+const DIGEST_LINE_LIMIT = 120
+
+/**
+ * The first line of `text` that no earlier pass in the digest used: a batch of passes repeats the
+ * same "Session … finished a pass" headline, so the body line is the part worth keeping.
+ */
+function digestLine(text: string, seen: Set<string>): string {
+  for (const raw of text.split("\n")) {
+    const flat = raw.replace(/\s+/g, " ").trim()
+    if (flat === "") continue
+    const end = flat.search(/[.!?](?:\s|$)/)
+    const sentence = end < 0 ? flat : flat.slice(0, end + 1)
+    const short = sentence.length > DIGEST_LINE_LIMIT ? `${sentence.slice(0, DIGEST_LINE_LIMIT - 1)}…` : sentence
+    if (seen.has(short)) continue
+    seen.add(short)
+    return short
+  }
+  return ""
+}
+
+/** Several passes for one session as one compact message. */
+function digest(items: readonly Envelope[]): string {
+  const header = `${items.length} passes since last update`
+  const lines = [header]
+  const seen = new Set<string>()
+  let size = header.length
+  for (const item of items) {
+    const line = digestLine(item.text, seen)
+    if (line === "" || size + line.length + 3 > DIGEST_LIMIT) continue
+    size += line.length + 3
+    lines.push(`- ${line}`)
+  }
+  return lines.join("\n")
+}
+
 /** Pending batches keyed by sessionID ("" for events without a session). */
 export type BatchState = Readonly<Record<string, PendingBatch>>
 
@@ -117,6 +154,7 @@ export class PassBatcher {
     this.pending.delete(key)
     const [first] = batch.items
     if (first === undefined) return undefined
-    return { ...first, text: batch.items.map((item) => item.text).join("\n") }
+    // one pass keeps its full text; several become one digest instead of a wall of repeats
+    return batch.items.length === 1 ? first : { ...first, text: digest(batch.items) }
   }
 }

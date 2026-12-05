@@ -64,6 +64,18 @@ describe("/relay chat command", () => {
     expect(text).toContain("discord: disabled (discord.enabled is false)")
   })
 
+  it("says slash commands cannot be answered while the gateway is down", async () => {
+    const { deps, run } = await harness()
+    deps.transports = [
+      { name: "discord", state: "live", reason: "polling, gateway down: 4014 Disallowed intent(s)" },
+    ]
+
+    const text = await run("status")
+
+    expect(text).toContain("4014")
+    expect(text).toContain("slash commands need the gateway")
+  })
+
   it("lists sessions with their titles", async () => {
     const { run } = await harness()
 

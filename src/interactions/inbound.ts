@@ -19,13 +19,13 @@ import {
 import { identity } from "../notify.js"
 import { getPreferences, setCategory, setMode, setPreset } from "../preferences.js"
 import { DISCORD_STATE_FILE } from "../providers/discord.js"
-import { loadListing, loadSelected, saveListing, saveSelected } from "../selection.js"
+import { loadListing, loadSelected, loadSelection, saveListing, saveSelected } from "../selection.js"
 import type { CorrelationStore, PendingInteraction } from "./correlation.js"
 
 export type { PairingDeps }
 
 const USAGE =
-  "commands: /relay status | /relay sessions | /relay select <number|sessionID> | /relay notifications [category on|off] [mode immediate|batch|final_only] [preset all|important|completion] | /relay model [providerID modelID] | /relay pair [whatsapp|discord] | /relay unpair [whatsapp|discord] | /relay invite [discord] | /relay group | /relay send <path> [caption] | /relay help"
+  "commands: /relay status | /relay sessions | /relay select <number|sessionID> | /relay inspect <number|sessionID> | /relay notifications [category on|off] [mode immediate|batch|final_only] [preset all|important|completion] | /relay model [providerID modelID] | /relay pair [whatsapp|discord] | /relay unpair [whatsapp|discord] | /relay invite [discord] | /relay group | /relay send <path> [caption] | /relay help"
 
 /** Models listed by `/relay model` before it stops, so the answer stays one readable message. */
 const MODEL_LINES = 25
@@ -95,6 +95,8 @@ export interface RelayCommandDeps {
   prompt?: (input: { sessionID: string; text: string }) => Promise<void>
   /** `/relay send`: posts one image to every live transport; absent when the caller has none. */
   image?: (input: { path: string; caption?: string }) => Promise<string>
+  /** `/relay inspect`: one session's recent turns (`ctx.session.context`). */
+  inspect?: (input: { sessionID: string }) => Promise<string>
 }
 
 /**
@@ -134,6 +136,12 @@ export async function handleInbound(message: InboundMessage, deps: InboundDeps):
         expired.sessionID,
       )
     }
+    // a reply quoting a delivered notification goes to the session that produced it, and that
+    // session becomes the target; a dead session falls back inside forwardPrompt
+    if (message.quotedID !== undefined) {
+      const notification = deps.store.getNotification(message.quotedID)
+      if (notification !== undefined) return forwardPrompt(text, deps, notification.sessionID)
+    }
     return forwardPrompt(text, deps)
   }
 
@@ -145,19 +153,21 @@ export async function handleInbound(message: InboundMessage, deps: InboundDeps):
   }
   if (pending.type === "form") {
     const outcome = await replyForm(pending, sessionID, text, deps)
-    if (outcome.settled) await deps.store.complete(pending.messageID)
+    // every transport that mirrored this form dies with it, not just the one the answer came on
+    if (outcome.settled && pending.formID !== undefined) await deps.store.settleForm(pending.formID)
     return await answer(outcome.reply, sessionID)
   }
+  let permissionID: string
   try {
-    await replyPermission(pending, sessionID, text, deps)
+    permissionID = await replyPermission(pending, sessionID, text, deps)
   } catch (error) {
     return await answer(
       `⚠️ permission ${pending.permissionID ?? ""} not answered: ${(error as Error).message}`.trim(),
       sessionID,
     )
   }
-  await deps.store.complete(pending.messageID)
-  return await answer(`✅ permission ${pending.permissionID ?? ""} answered`.trim(), sessionID)
+  await deps.store.settlePermission(permissionID)
+  return await answer(`✅ permission ${permissionID} answered`, sessionID)
 }
 
 /** The identity line in front of an answer, naming the session when the host knows its title. */
@@ -182,18 +192,23 @@ async function titleOf(sessionID: string | undefined, deps: InboundDeps): Promis
  * active one. Anything ambiguous gets a question instead of a guess, and a selection the host no
  * longer lists (archived or gone) is never written into.
  */
-async function forwardPrompt(text: string, deps: InboundDeps): Promise<string | undefined> {
+async function forwardPrompt(text: string, deps: InboundDeps, forcedSessionID?: string): Promise<string | undefined> {
   if (text === "") return undefined
   const send = deps.prompt
   if (send === undefined) return `${identity()}\ncannot forward: the plugin host exposes no session prompt`
   const active = await activeSessions(deps)
-  const selected = await selectedSession(deps)
-  const chosen =
-    selected === undefined
-      ? active.length === 1
-        ? active[0]
-        : undefined
-      : active.find((session) => session.id === selected)
+  // a quoted notification names its session; if it is gone, fall back to the ordinary choice
+  let chosen =
+    forcedSessionID === undefined ? undefined : active.find((session) => session.id === forcedSessionID)
+  if (chosen === undefined) {
+    const selected = await selectedSession(deps)
+    chosen =
+      selected === undefined
+        ? active.length === 1
+          ? active[0]
+          : undefined
+        : active.find((session) => session.id === selected)
+  }
   if (chosen?.id === undefined) return `${identity()}\n${await sessionChoices(active, deps)}`
   const name = chosen.title ?? chosen.id
   // one forward per inbound message: a redelivery never reaches here, the transport dedupes it
@@ -201,6 +216,14 @@ async function forwardPrompt(text: string, deps: InboundDeps): Promise<string | 
     await send({ sessionID: chosen.id, text: text.slice(0, PROMPT_LIMIT) })
   } catch (error) {
     return `${identity(name)}\ncould not send to '${name}': ${(error as Error).message}`
+  }
+  // a forwarded prompt is real traffic: the next answer belongs to this session unless /relay select
+  // names another one, and the other host reads the same choice from disk
+  deps.selected.sessionID = chosen.id
+  try {
+    await saveSelected(deps.configPath, chosen.id, "auto")
+  } catch {
+    // the memory value still holds; only the cross-host mirror is lost
   }
   return `${identity(name)}\nsent to '${name}'`
 }
@@ -249,12 +272,17 @@ export async function relayCommand(text: string, deps: RelayCommandDeps, session
     case "status": {
       const prefs = await getPreferences(deps.configPath)
       const on = CATEGORIES.filter((category) => prefs.categories[category])
+      // disk wins: a selection made in the other host must show here too
+      const selection = await loadSelection(deps.configPath)
+      const active = selection?.sessionID ?? deps.selected.sessionID
+      const source = selection?.source ?? (active === undefined ? undefined : "manual")
       const lines = [
         `provider: ${deps.provider}`,
         ...(deps.transports ?? []).map(
           (transport) =>
             `${transport.name}: ${transport.state}${transport.reason === undefined ? "" : ` (${transport.reason})`}`,
         ),
+        `session: ${active === undefined ? "none" : `${active} (${source})`}`,
         `preset: ${prefs.preset}`,
         `mode: ${prefs.mode}`,
         `on: ${on.join(", ") || "none"}`,
@@ -262,6 +290,10 @@ export async function relayCommand(text: string, deps: RelayCommandDeps, session
       if (deps.pending !== undefined) {
         const pending = deps.pending()
         lines.push(`pending batches: ${pending.sessions} (${pending.items} messages)`)
+      }
+      // interactions arrive over the gateway only: with it down, say what cannot be answered
+      if ((deps.transports ?? []).some((transport) => transport.name === "discord" && transport.reason?.includes("polling"))) {
+        lines.push("note: Discord slash commands need the gateway; while it is down only typed messages work")
       }
       if (prefs.preset !== "all") lines.push('note: the preset overrides the category list until preset is "all"')
       return lines.join("\n")
@@ -286,6 +318,8 @@ export async function relayCommand(text: string, deps: RelayCommandDeps, session
       const title = sessions.find((session) => session.id === id)?.title
       return `selected ${id}${title === undefined || title === "" ? "" : ` — ${title}`}`
     }
+    case "inspect":
+      return inspect(args, deps)
     case "notifications":
       return notifications(args, deps)
     case "model":
@@ -439,6 +473,33 @@ async function sendImage(args: readonly string[], deps: RelayCommandDeps): Promi
 }
 
 /**
+ * `/relay inspect <number|sessionID>`: a session's own recent turns. `orchestratorOnly` keeps a
+ * subagent's events off the chat, so this is how its work becomes visible — on request only.
+ */
+async function inspect(args: readonly string[], deps: RelayCommandDeps): Promise<string> {
+  const arg = args[0]
+  if (arg === undefined) return "usage: /relay inspect <number|sessionID>"
+  const read = deps.inspect
+  if (read === undefined) return "inspect needs the plugin host (ctx.session.context)"
+  const sessions = await listSessions(deps)
+  let id = arg
+  if (/^\d+$/.test(arg)) {
+    const target = ((await loadListing(deps.configPath)) ?? sessions)[Number(arg) - 1]
+    if (target?.id === undefined) {
+      return `usage: /relay inspect <number|sessionID>\n${await listing(deps, sessions)}`
+    }
+    id = target.id
+  }
+  const title = sessions.find((session) => session.id === id)?.title
+  const name = title === undefined || title === "" ? id : `${id} — ${title}`
+  try {
+    return `🔎 ${name}\n${await read({ sessionID: id })}`
+  } catch (error) {
+    return `🔎 ${name}\ninspect failed: ${(error as Error).message}`
+  }
+}
+
+/**
  * `/relay help`: every subcommand with its one-line purpose, plus the values a user asks about most
  * (provider, preset, mode, model) so the answer to "what is going on" rarely needs a second command.
  */
@@ -454,6 +515,7 @@ async function help(deps: RelayCommandDeps): Promise<string> {
     "/relay status — provider, preset, mode, enabled categories, pending batches",
     "/relay sessions — recent sessions as a numbered list; select takes those numbers",
     "/relay select <number|sessionID> — session that prompts and answers go to",
+    "/relay inspect <number|sessionID> — recent turns of a session, including a silent subagent's",
     "/relay notifications [category on|off] [mode immediate|batch|final_only] [preset all|important|completion] — notification categories and delivery",
     "/relay model [providerID modelID] — model that summarises notifications",
     "/relay pair [whatsapp|discord] — link a transport through a form",
@@ -715,7 +777,7 @@ async function replyPermission(
   sessionID: string,
   text: string,
   deps: InboundDeps,
-): Promise<void> {
+): Promise<string> {
   const permissionID = pending.permissionID
   if (permissionID === undefined) throw new Error(`interaction ${pending.messageID} has no permissionID`)
   const reply = deps.replyPermission
@@ -723,6 +785,7 @@ async function replyPermission(
     throw new Error("permission replies need the plugin host (ctx.permission.reply)")
   }
   await reply({ sessionID, requestID: permissionID, decision: decisionOf(text) })
+  return permissionID
 }
 
 /** "always" is explicit; anything that is not a clear yes is a reject so a typo cannot approve. */

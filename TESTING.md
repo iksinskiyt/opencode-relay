@@ -29,6 +29,7 @@ transport is live, the `mock` sink takes over automatically.
 bun run build   # tsc emit
 bun run lint    # tsc --noEmit over src/
 bun run test    # vitest: providers, correlation, forms, unpair, batching, retry, dedupe, AI, inbound
+bun scripts/mock-scenario.ts   # runnable mock harness: junction fix, permission round-trip, dispatch, dedupe
 ```
 
 Images, without a phone: `/relay send <path> [caption]`, or drop a png/jpg in `auth-state/outbox/`

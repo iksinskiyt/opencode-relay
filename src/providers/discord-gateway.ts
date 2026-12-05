@@ -10,10 +10,24 @@ const GATEWAY_URL = "wss://gateway.discord.gg/?v=10&encoding=json"
 export const GATEWAY_INTENTS = 1 | 512 | 4096 | 32768
 /** Close 4000-mid: the documented "session is a zombie" reason when a heartbeat is not acked. */
 const ZOMBIE = 4000
-/** Auth and sharding failures: reconnecting cannot fix them, so REST polling takes over for good. */
-const FATAL = new Set([4004, 4010, 4011, 4012, 4013, 4014])
+/**
+ * Auth and sharding failures: reconnecting cannot fix them, so REST polling takes over for good.
+ * 4014 ("disallowed intents") is not here: flipping the portal intent clears it, so it keeps
+ * retrying (with the growing backoff) and recovers live instead of needing a host restart.
+ */
+const FATAL = new Set([4004, 4010, 4011, 4012, 4013])
 const EPHEMERAL = 64
 const DEFAULT_HEARTBEAT_MS = 41_250
+/** A failed command PUT is retried on its own: REST never needs the gateway. */
+const REGISTER_RETRY_MS = 60_000
+
+/** Error object to a loggable message: pino drops `Error` fields, so `{ error }` prints `{}`. */
+export const errText = (error: unknown): string =>
+  error instanceof Error ? error.message : String(error)
+
+/** A 429 waits Discord's window; anything else waits the default interval. */
+const registerDelayMs = (error: unknown): number =>
+  error instanceof RateLimitedError ? error.delayMs : REGISTER_RETRY_MS
 
 /** Why Discord (or the socket) closed the gateway: what `/relay status` and doctor report. */
 export interface GatewayClose {
@@ -55,6 +69,13 @@ export interface GatewaySocket {
   close(code?: number, reason?: string): void
 }
 
+/** One option of a slash command; a subcommand carries its own options nested. */
+export interface DiscordOption {
+  readonly name?: string
+  readonly value?: unknown
+  readonly options?: readonly DiscordOption[]
+}
+
 /** The fields of an INTERACTION_CREATE payload this relay reads. */
 export interface DiscordInteraction {
   readonly id: string
@@ -68,7 +89,7 @@ export interface DiscordInteraction {
     readonly custom_id?: string
     /** Chosen values of a select menu. */
     readonly values?: readonly string[]
-    readonly options?: readonly { readonly name: string; readonly value?: unknown }[]
+    readonly options?: readonly DiscordOption[]
   }
 }
 
@@ -97,6 +118,7 @@ export const RELAY_SUBCOMMANDS = [
   "status",
   "sessions",
   "select",
+  "inspect",
   "notifications",
   "model",
   "pair",
@@ -110,9 +132,12 @@ export const RELAY_SUBCOMMANDS = [
 /** Subcommand -> how its options become the words `/relay` parses: [option name, prefix word]. */
 const SUB_OPTIONS: Readonly<Record<string, readonly (readonly [string, string?])[]>> = {
   select: [["session"]],
+  inspect: [["session"]],
   // `mode`/`preset` read as "<key> <value>"; a category change carries its own two words
   notifications: [["mode", "mode"], ["preset", "preset"], ["change"]],
-  model: [["providerID"], ["modelID"]],
+  // Discord option names must be lowercase: the slash payload carries provider_id/model_id and
+  // interactionText maps them back to the typed `relay model <provider> <model>` words
+  model: [["provider_id"], ["model_id"]],
   // path and caption are free text: the relay rejoins the words it finds a file for
   send: [["path"], ["caption"]],
   pair: [["provider"]],
@@ -133,9 +158,12 @@ export const BUTTON_ANSWERS: Readonly<Record<string, string>> = {
  */
 export function interactionText(interaction: DiscordInteraction): string | undefined {
   if (interaction.type !== 2) return undefined
-  const name = interaction.data?.name
+  const top = interaction.data?.name
+  // a real payload names `/relay` on top and the subcommand in its first option
+  const sub = top === "relay" ? interaction.data?.options?.[0] : undefined
+  const name = sub?.name ?? top
   if (name === undefined || !RELAY_SUBCOMMANDS.includes(name)) return undefined
-  const given = interaction.data?.options ?? []
+  const given = sub?.options ?? interaction.data?.options ?? []
   const args = (SUB_OPTIONS[name] ?? []).flatMap(([key, prefix]) => {
     const value = given.find((entry) => entry.name === key)?.value
     if (typeof value !== "string" || value === "") return []
@@ -175,8 +203,29 @@ export function interactionUserID(interaction: DiscordInteraction): string | und
   return interaction.member?.user?.id ?? interaction.user?.id
 }
 
-/** Discord wants `{name, value}` choices for a closed value set; the value is what `/relay` parses. */
-const choiceSet = (values: readonly string[]): unknown[] => values.map((value) => ({ name: value, value }))
+/**
+ * Discord wants `{name, value}` choices for a closed value set; the value is what `/relay` parses.
+ * `name` is only the picker label and must match `^[a-z0-9_-]{1,32}$` — spaces and capitals there
+ * fail the PUT with 400 — so labels are slugified while the value stays the typed words.
+ */
+const slug = (value: string): string => {
+  const base = value
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 32)
+  return base === "" ? "x" : base
+}
+
+const choiceSet = (values: readonly string[]): unknown[] => {
+  const seen = new Set<string>()
+  return values.map((value) => {
+    let name = slug(value)
+    while (seen.has(name)) name = `${name.slice(0, 30)}-x`
+    seen.add(name)
+    return { name, value }
+  })
+}
 
 /** Global application commands: `/relay` with one subcommand per typed command. */
 export function commandsBody(): unknown[] {
@@ -205,14 +254,17 @@ export function commandsBody(): unknown[] {
         sub("select", "Session that prompts and answers go to", [
           option("session", "Number from /relay sessions, or a session id", true),
         ]),
+        sub("inspect", "Recent turns of a session, including a silent subagent's", [
+          option("session", "Number from /relay sessions, or a session id", true),
+        ]),
         sub("notifications", "Notification categories and delivery", [
           option("mode", "Delivery mode", false, ["immediate", "batch", "final_only"]),
           option("preset", "Which categories notify", false, ["all", "important", "completion"]),
           option("change", "Turn one category on or off", false, CATEGORIES.flatMap((name) => [`${name} on`, `${name} off`])),
         ]),
         sub("model", "Model that summarises notifications", [
-          option("providerID", "Provider of the model"),
-          option("modelID", "Model id"),
+          option("provider_id", "Provider of the model (e.g. opencode)"),
+          option("model_id", "Model id (e.g. muse-spark-1.3)"),
         ]),
         sub("pair", "Link a transport through a form", [provider("whatsapp or discord")]),
         sub("unpair", "Log out and remove a transport's target", [provider("whatsapp or discord")]),
@@ -230,25 +282,101 @@ export function commandsBody(): unknown[] {
   ]
 }
 
-/** PUT the command set; the application id comes from READY, else REST. Returns the id used. */
+/**
+ * Register `/relay` without burning Discord's command buckets on every boot:
+ * identical set -> nothing; missing command -> POST (5/4s bucket, not the PUT's 2/33s);
+ * changed command -> PUT. The application id comes from READY, else REST. Returns the id used.
+ */
 export async function registerCommands(
   token: string,
   fetchImpl: typeof fetch = fetch,
   appID?: string,
 ): Promise<string> {
   const id = appID ?? (await applicationID(token, fetchImpl))
-  const response = await fetchImpl(`${API}/applications/${encodeURIComponent(id)}/commands`, {
-    method: "PUT",
-    headers: { authorization: `Bot ${token}`, "content-type": "application/json" },
-    body: JSON.stringify(commandsBody()),
-  })
+  const headers = { authorization: `Bot ${token}`, "content-type": "application/json" }
+  const url = `${API}/applications/${encodeURIComponent(id)}/commands`
+  const wanted = commandsBody() as { name: string; description: string }[]
+
+  const listed = await send(fetchImpl, "GET", url, headers)
+  if (listed.ok) {
+    const existing = (await listed.json().catch(() => [])) as { name: string; description: string; options?: unknown }[]
+    const have = existing.find((entry) => entry.name === "relay")
+    const want = wanted.find((entry) => entry.name === "relay")
+    if (have !== undefined && want !== undefined && stable(have) === stable(want)) return id // already current
+    if (have === undefined && want !== undefined) {
+      // the create bucket is far kinder than the replace bucket
+      const created = await send(fetchImpl, "POST", url, headers, want)
+      if (created.ok) return id
+      if (created.status !== 429) {
+        // a failed create (400 body, 403) falls through to the full replace below
+        const text = await created.text().catch(() => "")
+        if (created.status !== 400 && created.status !== 403) {
+          throw new Error(`discord command creation failed: ${created.status} ${text}`)
+        }
+      } else {
+        const text = await created.text().catch(() => "")
+        throw new RateLimitedError(retryWindow(text))
+      }
+    }
+  }
+
+  const response = await send(fetchImpl, "PUT", url, headers, wanted)
   if (!response.ok) {
+    const text = await response.text().catch(() => "")
+    if (response.status === 429) {
+      // Discord's own window: honor it instead of hammering a PUT that can never land
+      throw new RateLimitedError(retryWindow(await text))
+    }
     // response body only: the Authorization header never reaches a log or an error message
-    throw new Error(
-      `discord command registration failed: ${response.status} ${await response.text().catch(() => "")}`,
-    )
+    throw new Error(`discord command registration failed: ${response.status} ${text}`)
   }
   return id
+}
+
+const send = (fetchImpl: typeof fetch, method: string, url: string, headers: Record<string, string>, body?: unknown): Promise<Response> =>
+  fetchImpl(url, {
+    method,
+    headers,
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  })
+
+/** Field order must not matter: Discord reshapes an accepted command before echoing it. */
+const stable = (value: unknown): string => JSON.stringify(sortKeys(value))
+
+const sortKeys = (value: unknown): unknown => {
+  if (Array.isArray(value)) return value.map(sortKeys)
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([key, entry]) => [key, sortKeys(entry)]),
+    )
+  }
+  return value
+}
+
+/** Discord answered 429: the retry must wait `delayMs`, not the default interval. */
+export class RateLimitedError extends Error {
+  readonly delayMs: number
+  constructor(delayMs: number) {
+    super(`discord rate limited, retry in ${Math.round(delayMs / 1000)}s`)
+    this.name = "RateLimitedError"
+    this.delayMs = delayMs
+  }
+}
+
+/** `retry_after` from a 429 body, floored at 5s and capped at 2min; unparsable bodies use the floor. */
+const retryWindow = (text: string): number => {
+  let waitMs = 5_000
+  try {
+    const body = JSON.parse(text) as { retry_after?: unknown }
+    if (typeof body.retry_after === "number" && body.retry_after > 0) {
+      waitMs = Math.min(Math.ceil(body.retry_after * 1_000), 120_000)
+    }
+  } catch {
+    // unparsable body: the fixed floor above still applies
+  }
+  return waitMs
 }
 
 /** The application the commands belong to: its own endpoint, then the bot user as a last resort. */
@@ -263,19 +391,37 @@ async function applicationID(token: string, fetchImpl: typeof fetch): Promise<st
   throw new Error("discord application id unavailable (DISCORD_BOT_TOKEN not accepted)")
 }
 
-/** Edit the deferred reply, then post any overflow chunks as ephemeral followups. */
+/**
+ * Edit the deferred reply, then post any overflow chunks as ephemeral followups. When the deferral
+ * never landed, answer through the interaction callback instead: an edit of `@original` that does
+ * not exist leaves Discord's client spinning until the command times out.
+ */
 async function answerInteraction(
   interaction: DiscordInteraction,
   appID: string | undefined,
   chunks: readonly string[],
   fetchImpl: typeof fetch,
+  deferred: boolean,
 ): Promise<void> {
   const base = `${API}/webhooks/${appID ?? "@me"}/${interaction.token}`
   const headers = { "content-type": "application/json" }
-  for (const [index, chunk] of chunks.entries()) {
-    const url = index === 0 ? `${base}/messages/@original` : base
-    await fetchImpl(url, {
-      method: index === 0 ? "PATCH" : "POST",
+  const [first, ...rest] = chunks
+  if (!deferred) {
+    await fetchImpl(`${API}/interactions/${interaction.id}/${interaction.token}/callback`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ type: 4, data: { content: first ?? "", flags: EPHEMERAL } }),
+    }).catch(() => undefined)
+  } else if (first !== undefined) {
+    await fetchImpl(`${base}/messages/@original`, {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({ content: first, flags: EPHEMERAL }),
+    }).catch(() => undefined)
+  }
+  for (const chunk of rest) {
+    await fetchImpl(base, {
+      method: "POST",
       headers,
       body: JSON.stringify({ content: chunk, flags: EPHEMERAL }),
     }).catch(() => undefined)
@@ -306,8 +452,8 @@ export interface DiscordGateway {
   /** Registers the slash commands if that has not succeeded yet. */
   register(): Promise<void>
   applicationID(): string | undefined
-  /** Answer one interaction: defer ephemerally, then edit with the reply chunks. */
-  answer(interaction: DiscordInteraction, chunks: readonly string[]): Promise<void>
+  /** Answer one interaction: edit the deferred reply, or answer it directly when the defer failed. */
+  answer(interaction: DiscordInteraction, chunks: readonly string[], deferred?: boolean): Promise<void>
 }
 
 /**
@@ -329,6 +475,7 @@ export function createDiscordGateway({
   let socket: GatewaySocket | undefined
   let heartbeat: ReturnType<typeof setInterval> | undefined
   let reconnect: ReturnType<typeof setTimeout> | undefined
+  let registerTimer: ReturnType<typeof setTimeout> | undefined
   let seq: number | null = null
   let sessionID: string | undefined
   let resumeURL: string | undefined
@@ -338,12 +485,13 @@ export function createDiscordGateway({
   let ready = false
   let stopped = false
   let registered = false
+  let registering: Promise<void> | undefined
 
   const send = (payload: unknown): void => {
     try {
       socket?.send(JSON.stringify(payload))
     } catch (error) {
-      log.warn({ error }, "discord gateway send failed")
+      log.warn({ err: errText(error) }, "discord gateway send failed")
     }
   }
 
@@ -356,23 +504,47 @@ export function createDiscordGateway({
     if (stopped) return
     attempt += 1
     const ms = backoff(attempt)
-    log.warn({ ms, attempt, close }, "discord gateway down, polling until reconnect")
+    // closeHint names the fix in one line: 4014 is a portal intent, 4004 is a bad token
+    log.warn(
+      { ms, attempt, ...(close === undefined ? {} : { close, hint: closeHint(close) }) },
+      "discord gateway down, polling until reconnect",
+    )
     onDown?.(close)
     reconnect = setTimeout(connect, ms)
     reconnect.unref?.()
   }
 
-  const register = async (): Promise<void> => {
-    if (registered) return
-    registered = true
-    try {
-      appID = await registerCommands(token, fetchImpl, appID)
-      log.info({ applicationID: appID }, "discord slash commands registered")
-    } catch (error) {
-      // a failed PUT only costs the slash surface: typed commands keep working
-      registered = false
-      log.warn({ error }, "discord command registration failed")
+  const register = (): Promise<void> => {
+    if (registered) return Promise.resolve()
+    if (registering !== undefined) {
+      // the start-up attempt is in flight: retry after it if it failed, so READY's app id is used
+      return registering.then(() => register())
     }
+    registering = (async () => {
+      try {
+        // READY may have named the application meanwhile: never replace it with the REST lookup
+        const id = await registerCommands(token, fetchImpl, appID)
+        appID ??= id
+        registered = true
+        // global scope: no guild id is configured, so no per-guild PUT; Discord still propagates it
+        log.info({ applicationID: appID, scope: "global" }, "discord slash commands registered")
+      } catch (error) {
+        // a failed PUT only costs the slash surface: typed commands keep working. The gateway may be
+        // down (4014), so retry on a timer too: the portal fix must register without a host restart.
+        // `{ error }` renders `{}` under pino: the message carries the status and the fix
+        log.warn({ err: errText(error), delayMs: registerDelayMs(error) }, "discord command registration failed, retrying")
+        if (stopped) return
+        if (registerTimer !== undefined) clearTimeout(registerTimer)
+        registerTimer = setTimeout(() => {
+          registerTimer = undefined
+          void register()
+        }, registerDelayMs(error))
+        registerTimer.unref?.()
+      } finally {
+        registering = undefined
+      }
+    })()
+    return registering
   }
 
   const dispatch = (type: string | null | undefined, data: unknown): void => {
@@ -395,13 +567,13 @@ export function createDiscordGateway({
     }
     if (type === "MESSAGE_CREATE") {
       void Promise.resolve(onMessage(data as DiscordMessage)).catch((error: unknown) =>
-        log.error({ error }, "discord gateway inbound handling failed"),
+        log.error({ err: errText(error) }, "discord gateway inbound handling failed"),
       )
       return
     }
     if (type === "INTERACTION_CREATE") {
       void Promise.resolve(onInteraction(data as DiscordInteraction)).catch((error: unknown) =>
-        log.error({ error }, "discord interaction handling failed"),
+        log.error({ err: errText(error) }, "discord interaction handling failed"),
       )
     }
   }
@@ -475,7 +647,7 @@ export function createDiscordGateway({
     try {
       opened = socketOf(url)
     } catch (error) {
-      log.error({ error }, "discord gateway socket could not open")
+      log.error({ err: errText(error) }, "discord gateway socket could not open")
       schedule()
       return
     }
@@ -484,7 +656,7 @@ export function createDiscordGateway({
       try {
         handle(JSON.parse(String(event.data)) as Payload)
       } catch (error) {
-        log.warn({ error }, "discord gateway payload unreadable")
+        log.warn({ err: errText(error) }, "discord gateway payload unreadable")
       }
     }
     opened.onerror = (event) => log.warn({ error: String(event) }, "discord gateway socket error")
@@ -513,12 +685,17 @@ export function createDiscordGateway({
       stopped = false
       if (reconnect !== undefined) clearTimeout(reconnect)
       reconnect = undefined
+      // register before the socket: the REST PUT works while the gateway is down (4014), and a
+      // Discord user must find /relay listed even then
+      void register()
       connect()
     },
     stop() {
       stopped = true
       if (reconnect !== undefined) clearTimeout(reconnect)
       reconnect = undefined
+      if (registerTimer !== undefined) clearTimeout(registerTimer)
+      registerTimer = undefined
       stopHeartbeat()
       const closing = socket
       socket = undefined
@@ -532,8 +709,8 @@ export function createDiscordGateway({
     applicationID() {
       return appID
     },
-    async answer(interaction, chunks) {
-      await answerInteraction(interaction, appID, chunks, fetchImpl)
+    async answer(interaction, chunks, deferred = true) {
+      await answerInteraction(interaction, appID, chunks, fetchImpl, deferred)
     },
   }
 }

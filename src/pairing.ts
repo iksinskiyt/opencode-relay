@@ -6,7 +6,8 @@ import qrcode from "qrcode-terminal"
 import { addToAllowlist, type Config, loadConfig, setDiscordTarget, updateConfig } from "./config.js"
 import { discordToken } from "./env.js"
 import type { CorrelationStore } from "./interactions/correlation.js"
-import { LINKED_TEXT, linkDiscord } from "./providers/discord.js"
+import { LINKED_TEXT, linkDiscord, gatewayState } from "./providers/discord.js"
+import { closeHint } from "./providers/discord-gateway.js"
 import type { PairingSocket } from "./providers/whatsapp.js"
 import { NETWORK_TIMEOUT_MS } from "./timeout.js"
 
@@ -345,10 +346,18 @@ function discordReady(config: Config): boolean {
 }
 
 /**
+ * Last gateway close as one notice line: 4014 means the portal's MESSAGE_CONTENT toggle is off.
+ * Empty when no gateway has failed against this state root.
+ */
+async function gatewayHint(deps: PairTextDeps): Promise<string> {
+  const state = await gatewayState(deps.pairing?.dataDir ?? join(dirname(deps.configPath), "auth-state"))
+  return state?.close === undefined ? "" : `\ngateway: last close ${closeHint(state.close)}`
+}
+
+/**
  * The id the user typed: check it against Discord, post the proof notice, then persist the pick.
  * A failure shows Discord's own error text; the token is never in a response body.
- */
-async function linkDiscordReply(
+ */async function linkDiscordReply(
   target: "channel" | "dm",
   answer: Readonly<Record<string, FormValue>>,
   deps: PairReplyDeps,
@@ -386,7 +395,9 @@ async function linkDiscordReply(
     target === "dm"
       ? await allowDiscordUser(deps.configPath, id)
       : "\nallowlist: a channel pair proves no user ID - add your Discord user ID to security.allowlist by hand"
-  await say(`discord: linked - posted "${LINKED_TEXT}"; restart OpenCode to go live${allowlist}`)
+  // the last gateway close is why the link may not go live: 4014 names the portal toggle to flip
+  const gateway = await gatewayHint(deps)
+  await say(`discord: linked - posted "${LINKED_TEXT}"; restart OpenCode to go live${allowlist}${gateway}`)
   // the gateway registers on connect; a pair done while polling needs the commands now
   try {
     await deps.pairing?.onDiscordLinked?.()

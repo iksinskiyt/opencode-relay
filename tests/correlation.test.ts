@@ -91,6 +91,21 @@ describe("correlation store", () => {
     expect(await store.settleForm("frm_missing")).toBe(0)
   })
 
+  it("settles every transport prompt of a permission answered elsewhere", async () => {
+    const store = await createCorrelationStore(await tempDir())
+    await store.add(input())
+    await store.add(input({ messageID: "msg-2", provider: "whatsapp" }))
+    await store.add(input({ messageID: "msg-3", permissionID: "per_2" }))
+
+    // a TUI answer kills both mirrored prompts, the other permission and an unknown id stay live
+    expect(await store.settlePermission("per_1")).toBe(2)
+    expect(store.get("msg-1")?.status).toBe("resolved")
+    expect(store.get("msg-2")?.status).toBe("resolved")
+    expect(store.get("msg-3")?.status).toBe("pending")
+    expect(await store.settlePermission("per_1")).toBe(0)
+    expect(await store.settlePermission("per_missing")).toBe(0)
+  })
+
   it("expires prompts past their ttl", async () => {
     const dir = await tempDir()
     let clock = 1_000
@@ -121,5 +136,28 @@ describe("correlation store", () => {
     clock += DEFAULT_TTL_MS + 2 * 60 * 60 * 1000
     expect(await reopened.expire()).toBe(0)
     expect(reopened.list()).toHaveLength(0)
+  })
+
+  it("records a notification by message ID and is idempotent on redelivery", async () => {
+    const store = await createCorrelationStore(await tempDir())
+    await store.recordNotification("whatsapp", "wam-1", "ses-9")
+    await store.recordNotification("whatsapp", "wam-1", "ses-other")
+
+    expect(store.getNotification("wam-1")?.sessionID).toBe("ses-9")
+    expect(store.getNotification("wam-1")?.provider).toBe("whatsapp")
+    expect(store.getNotification("wam-missing")).toBeUndefined()
+  })
+
+  it("keeps notification records across instances and expires them lazily", async () => {
+    const dir = await tempDir()
+    let clock = 1_000
+    const store = await createCorrelationStore(dir, () => clock)
+    await store.recordNotification("discord", "dm-1", "ses-2")
+
+    const reopened = await createCorrelationStore(dir, () => clock)
+    expect(reopened.getNotification("dm-1")?.sessionID).toBe("ses-2")
+
+    clock += 25 * 60 * 60 * 1000
+    expect(reopened.getNotification("dm-1")).toBeUndefined()
   })
 })

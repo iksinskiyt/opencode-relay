@@ -13,6 +13,16 @@ export function pluginRoot(moduleUrl: string = import.meta.url): string {
   return name === "dist" || name === "src" ? dirname(dir) : dir
 }
 
+let tmpSeq = 0
+
+/**
+ * Unique sibling temp path. Two host instances write the same state file; a shared `file.tmp` lets
+ * one rename the other's half-written file and throws ENOENT on the loser.
+ */
+export function tmpPath(file: string): string {
+  return `${file}.${process.pid}.${tmpSeq++}.tmp`
+}
+
 /**
  * Where config and state live: a data directory outside the install, so a reinstall or `git pull`
  * cannot drop the WhatsApp pairing and the repo never holds secrets.
@@ -39,8 +49,35 @@ export interface RelayPaths {
 function migrate(legacyConfig: string, configPath: string, dataDir: string): void {
   mkdirSync(dirname(configPath), { recursive: true })
   copyFileSync(legacyConfig, configPath)
-  const legacyState = join(dirname(legacyConfig), "auth-state")
-  if (!existsSync(dataDir) && existsSync(legacyState)) cpSync(legacyState, dataDir, { recursive: true })
+  copyState(join(dirname(legacyConfig), "auth-state"), dataDir)
+}
+
+/** `..` and symlinks are resolved before the check, so neither can step outside a root. */
+const real = (path: string): string => {
+  try {
+    return realpathSync(path)
+  } catch {
+    return resolve(path)
+  }
+}
+
+const fold = (value: string): string => (process.platform === "win32" ? value.toLowerCase() : value)
+
+/**
+ * Copies the auth-state files the data dir does not have yet. An existing file always wins: state
+ * left in the install is stale by definition once the data dir has its own selected session,
+ * interaction records or pairing.
+ *
+ * A junction or symlink onto the data dir makes the copy a directory onto itself, which throws and
+ * kills setup before it registers anything; state already inside the data dir is no migration either.
+ */
+function copyState(legacyState: string, dataDir: string): void {
+  if (!existsSync(legacyState)) return
+  const from = fold(real(legacyState))
+  const to = fold(real(dataDir))
+  if (from === to || from.startsWith(to + sep)) return
+  mkdirSync(dataDir, { recursive: true })
+  cpSync(legacyState, dataDir, { recursive: true, force: false, errorOnExist: false })
 }
 
 /**
@@ -57,8 +94,14 @@ export function resolvePaths(
   const home = dataRoot(env)
   const configPath = join(home, "config.json")
   const dataDir = join(home, "auth-state")
-  if (existsSync(configPath)) return { configPath, dataDir, source: "data", searched: [configPath] }
-  const candidates = [join(root, "config.json"), ...(location === root ? [] : [join(location, "config.json")])]
+  const dirs = [root, ...(location === root ? [] : [location])]
+  if (existsSync(configPath)) {
+    // a previous run moved the config; state files it left behind still belong in the data dir
+    const legacyState = dirs.map((dir) => join(dir, "auth-state")).find((dir) => existsSync(dir))
+    if (legacyState !== undefined) copyState(legacyState, dataDir)
+    return { configPath, dataDir, source: "data", searched: [configPath] }
+  }
+  const candidates = dirs.map((dir) => join(dir, "config.json"))
   const legacy = candidates.find((candidate) => existsSync(candidate))
   if (legacy !== undefined) {
     migrate(legacy, configPath, dataDir)
@@ -68,22 +111,12 @@ export function resolvePaths(
   return { configPath, dataDir, source: "missing", searched: [configPath] }
 }
 
-/** `..` and symlinks are resolved before the check, so neither can step outside a root. */
-const real = (path: string): string => {
-  try {
-    return realpathSync(path)
-  } catch {
-    return resolve(path)
-  }
-}
-
 /**
  * A path a user asked the relay to send: only files under one of these roots. Returns the resolved
  * path to send, or null when it is outside every root.
  */
 export function withinRoots(path: string, roots: readonly string[]): string | null {
   const candidate = real(path)
-  const fold = (value: string): string => (process.platform === "win32" ? value.toLowerCase() : value)
   for (const root of roots) {
     const base = real(root)
     if (fold(candidate) === fold(base) || fold(candidate).startsWith(fold(base) + sep)) return candidate

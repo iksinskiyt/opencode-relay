@@ -8,6 +8,7 @@ import {
   GATEWAY_INTENTS,
   interactionText,
   questionAnswer,
+  RateLimitedError,
   registerCommands,
   type GatewaySocket,
 } from "../src/providers/discord-gateway.js"
@@ -19,6 +20,12 @@ const capture = () => {
   return { log, lines }
 }
 
+/** REST stub for the background command registration: it must never reach the real Discord. */
+const stubFetch = (async (_url: string | URL | Request, init?: RequestInit) =>
+  init?.method === "PUT"
+    ? new Response("[]", { status: 200 })
+    : new Response(JSON.stringify({ id: "app0" }), { status: 200 })) as typeof fetch
+
 const gateway = (factory: (url: string) => GatewaySocket, overrides: Record<string, unknown> = {}) => {
   const { log, lines } = capture()
   const onMessage = vi.fn()
@@ -29,6 +36,7 @@ const gateway = (factory: (url: string) => GatewaySocket, overrides: Record<stri
     token: "s3cr3t",
     log,
     socket: factory,
+    fetchImpl: stubFetch,
     backoff: () => 0,
     onMessage,
     onInteraction,
@@ -61,7 +69,10 @@ describe("discord gateway protocol", () => {
     const calls: Array<{ url: string; init: RequestInit }> = []
     const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
       calls.push({ url: String(url), init: init ?? {} })
-      return new Response(JSON.stringify([]), { status: 200 })
+      // empty command list so registration creates; other calls need a real shape
+      return new Response(String(url).endsWith("/commands") ? "[]" : JSON.stringify({ id: "app9" }), {
+        status: 200,
+      })
     }) as typeof fetch
     const { created, onReady } = gateway(fake.factory, { fetchImpl })
 
@@ -71,14 +82,16 @@ describe("discord gateway protocol", () => {
 
     expect(onReady).toHaveBeenCalledWith("app9")
     expect(created.live()).toBe(true)
-    expect(calls[0]?.url).toBe("https://discord.com/api/v10/applications/app9/commands")
-    expect(calls[0]?.init.method).toBe("PUT")
-    const body = JSON.parse(String(calls[0]?.init.body)) as Array<{ name: string; options: Array<{ name: string }> }>
-    expect(body[0]?.name).toBe("relay")
-    expect(body[0]?.options.map((option) => option.name)).toEqual([
+    const put = calls.find((call) => call.init.method === "POST" && call.url.endsWith("/commands"))
+    expect(put?.url).toBe("https://discord.com/api/v10/applications/app9/commands")
+    // a create posts the single command object; the old replace path posted the whole array
+    const body = JSON.parse(String(put?.init.body)) as { name: string; options: Array<{ name: string }> }
+    expect(body.name).toBe("relay")
+    expect(body.options.map((option) => option.name)).toEqual([
       "status",
       "sessions",
       "select",
+      "inspect",
       "notifications",
       "model",
       "pair",
@@ -171,6 +184,58 @@ describe("discord gateway protocol", () => {
     created.stop()
   })
 
+  it("registers the slash commands while the gateway is down, so /relay is listed anyway", async () => {
+    const fake = sockets()
+    const writes: string[] = []
+    const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
+      if (init?.method === "POST" || init?.method === "PUT") writes.push(String(url))
+      // empty list: the missing command is created rather than replaced
+      return new Response(init?.method === "GET" ? "[]" : JSON.stringify({ id: "app9" }), { status: 200 })
+    }) as typeof fetch
+    const { created } = gateway(fake.factory, { fetchImpl })
+
+    created.start()
+    await flush()
+
+    // REST does not need the socket: the write went out although nothing is live
+    expect(created.live()).toBe(false)
+    expect(writes).toEqual(["https://discord.com/api/v10/applications/app9/commands"])
+    created.stop()
+  })
+
+  it("retries a 4014 close and registers once the portal intent is enabled", async () => {
+    const fake = sockets()
+    let writes = 0
+    const fetchImpl = (async (_url: string | URL | Request, init?: RequestInit) => {
+      if (init?.method === "PUT" || init?.method === "POST") {
+        writes += 1
+        return new Response("boom", { status: writes === 1 ? 500 : 200 })
+      }
+      // the app-id lookup needs an id; the command list must be empty so a write happens
+      if (String(_url).endsWith("/commands")) return new Response("[]", { status: 200 })
+      return new Response(JSON.stringify({ id: "app9" }), { status: 200 })
+    }) as typeof fetch
+    const { created, onDown } = gateway(fake.factory, { fetchImpl })
+
+    created.start()
+    await flush()
+    expect(writes).toBe(1) // the start-up registration that failed
+
+    // 4014 is not fatal: the intent can be flipped in the portal, so a retry follows
+    fake.last().close(4014, "Disallowed intent(s)")
+    await flush()
+    expect(onDown).toHaveBeenCalledWith({ code: 4014, reason: "Disallowed intent(s)" })
+    expect(fake.made).toHaveLength(2)
+
+    fake.last().open("app9")
+    await flush()
+
+    expect(created.live()).toBe(true)
+    expect(writes).toBe(2) // the reconnect re-ran the registration
+    expect(created.applicationID()).toBe("app9")
+    created.stop()
+  })
+
   it("keeps auth, intent and unknown close codes apart in the hint", () => {
     // the three the user can act on: a wrong token, a bad intent, a privileged intent switch
     expect(closeHint({ code: 4004 })).toContain("token")
@@ -195,7 +260,7 @@ describe("slash command payloads", () => {
         id: "i",
         type: 2,
         token: "t",
-        data: { name: "model", options: [option("providerID", "anthropic"), option("modelID", "opus")] },
+        data: { name: "model", options: [option("provider_id", "anthropic"), option("model_id", "opus")] },
       }),
     ).toBe("/relay model anthropic opus")
     // notifications options expand to the words the handler reads: "<key> <value>" and "<category> on"
@@ -216,6 +281,36 @@ describe("slash command payloads", () => {
       }),
     ).toBe("/relay notifications questions on")
     expect(interactionText({ id: "i", type: 2, token: "t", data: { name: "nope" } })).toBeUndefined()
+  })
+
+  it("reads the subcommand from a real nested payload", () => {
+    const option = (name: string, value: string) => ({ name, value })
+
+    // Discord sends /relay on top and the subcommand in its first option, not as data.name
+    expect(
+      interactionText({
+        id: "i",
+        type: 2,
+        token: "t",
+        data: { name: "relay", options: [{ name: "status", type: 1, options: [] }] },
+      }),
+    ).toBe("/relay status")
+    expect(
+      interactionText({
+        id: "i",
+        type: 2,
+        token: "t",
+        data: { name: "relay", options: [{ name: "select", type: 1, options: [option("session", "3")] }] },
+      }),
+    ).toBe("/relay select 3")
+    expect(
+      interactionText({
+        id: "i",
+        type: 2,
+        token: "t",
+        data: { name: "relay", options: [{ name: "nope", type: 1 }] },
+      }),
+    ).toBeUndefined()
   })
 
   it("maps our buttons to the answers the typed path understands", () => {
@@ -302,7 +397,39 @@ describe("slash command payloads", () => {
     expect(await registerCommands("t", fetchImpl)).toBe("app9")
     expect(calls).toEqual([
       "https://discord.com/api/v10/oauth2/applications/@me",
-      "https://discord.com/api/v10/applications/app9/commands",
+      "https://discord.com/api/v10/applications/app9/commands", // the list read
+      "https://discord.com/api/v10/applications/app9/commands", // missing there, so create
     ])
+  })
+
+  it("turns a 429 into a rate-limited error carrying Discord's retry window", async () => {
+    const fetchImpl = (async (url: string | URL | Request) =>
+      String(url).endsWith("/oauth2/applications/@me")
+        ? new Response(JSON.stringify({ id: "app9" }))
+        : new Response(JSON.stringify({ message: "You are being rate limited.", retry_after: 21.768 }), {
+            status: 429,
+          })) as typeof fetch
+
+    const error = await registerCommands("t", fetchImpl).then(
+      () => undefined,
+      (caught: unknown) => caught,
+    )
+    expect(error).toBeInstanceOf(RateLimitedError)
+    expect((error as RateLimitedError).delayMs).toBe(21_768) // ceil(21.768s)
+    expect(String(error)).toContain("rate limited")
+    expect(String(error)).toContain("22s") // the window reaches the log line
+  })
+
+  it("caps an absurd rate-limit window so a retry always happens", async () => {
+    const fetchImpl = (async (url: string | URL | Request) =>
+      String(url).endsWith("/oauth2/applications/@me")
+        ? new Response(JSON.stringify({ id: "app9" }))
+        : new Response(JSON.stringify({ retry_after: 99_999 }), { status: 429 })) as typeof fetch
+
+    const error = (await registerCommands("t", fetchImpl).catch((caught: unknown) => caught)) as
+      | RateLimitedError
+      | undefined
+    expect(error).toBeInstanceOf(RateLimitedError)
+    expect(error?.delayMs).toBe(120_000)
   })
 })

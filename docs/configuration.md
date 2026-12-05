@@ -55,7 +55,9 @@ Category defaults: all `true` except `sessionStarted`. Presets override the cate
 
 `orchestratorOnly` (default `true`) drops events from child sessions: the subagents an orchestrator
 spawns no longer notify, only the orchestrator's own session does. The parent comes from
-`session.created` (it carries `parentID`) or `ctx.session.get`, cached per session. Set it to
+`session.created` (it carries `parentID`) or `ctx.session.get`, cached per session. The child's spawn
+still reaches the chat as one "dispatched a subagent" notice under `sessionStarted`, and
+`/relay inspect <number|sessionID>` prints that child's recent turns on request. Set it to
 `false` to notify for every session again. If the parent lookup fails the event relays — losing the
 orchestrator's own notice is the worse mistake.
 
@@ -146,6 +148,7 @@ own chat or a paired sender.
 /relay status
 /relay sessions
 /relay select <number|sessionID>
+/relay inspect <number|sessionID>
 /relay notifications
 /relay notifications <category> on|off
 /relay notifications mode immediate|batch|final_only
@@ -266,6 +269,12 @@ true left-side bubbles need a second number paired as a dedicated bot, which is 
 identity line on every notification (`🤖 Relay · <session title>`) is what keeps the threads
 distinguishable despite that.
 
+
+A reply (quote) to a delivered notification is special: it is forwarded to the session that
+produced that notification, and that session becomes the selected target for later plain messages
+(`source: auto`, same as a forwarded prompt). A quoted form or permission prompt still answers that
+prompt first. Known limit: WhatsApp splits long messages, and only the first chunk carries the
+quoted-message anchor - a reply to chunk 2+ resolves as a plain message instead.
 
 A plain message with nothing pending is forwarded as a prompt: to the session picked with
 `/relay select` (read back from `auth-state/selected.json`), or to the only active session the host

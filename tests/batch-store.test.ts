@@ -35,7 +35,8 @@ describe("batch persistence", () => {
     after.restore(await loadBatches(dir, log))
     const flushed = after.flush()
     expect(flushed).toHaveLength(1)
-    expect(flushed[0]?.text).toBe("a\nb")
+    // the restored batch keeps both items; a flush renders them as the same digest a live batch gets
+    expect(flushed[0]?.text).toBe("2 passes since last update\n- a\n- b")
   })
 
   it("writes the latest state once per throttle window", async () => {
