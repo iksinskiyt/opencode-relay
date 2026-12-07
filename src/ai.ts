@@ -1,5 +1,9 @@
+import pino from "pino"
 import { loadConfig, updateConfig, type Config } from "./config.js"
 import type { Envelope } from "./envelope.js"
+
+/** Same name as the plugin's logger: one relay, one log stream. */
+const log = pino({ name: "opencode-relay" })
 
 /** Matches `Model.Ref` from @opencode/schema, the shape `ctx.experimental.generate.text` takes. */
 export interface ModelRef {
@@ -130,7 +134,9 @@ export async function summarizePass(
   try {
     const summary = (await generate({ prompt: PROMPT(text), model })).text.trim()
     return summary === "" ? text : summary
-  } catch {
+  } catch (error) {
+    // delivery must never fail on a summary, but a silent provider error looks like "AI is broken"
+    log.debug({ error, model }, "summary call failed, relaying the full text")
     return text
   }
 }
@@ -174,7 +180,8 @@ export class ModelProcessor implements Processor {
   /**
    * The configured model against the host's list. The list is asked for on demand: the plugin loads
    * in the background, so a list frozen at setup can be empty while the host is still starting. A
-   * miss re-queries the host and keeps the last good list.
+   * miss re-queries the host and keeps the last good list, then resolves the configured ID the same
+   * way `/relay model` did: exact first, then the typed variant/prefix (`matchModel`).
    */
   private async resolve(config: Config): Promise<ModelRef | null> {
     const known = resolveModel(config, this.available)
@@ -182,7 +189,13 @@ export class ModelProcessor implements Processor {
     if (!config.aiProcessing.enabled) return null
     const models = await this.listModels().catch(() => this.available)
     if (models.length > 0) this.available = models
-    return resolveModel(config, this.available)
+    const { providerID, modelID } = config.aiProcessing.model
+    const match = matchModel(providerID, modelID, this.available)
+    if (match.kind !== "match") {
+      log.debug({ providerID, modelID, kind: match.kind }, "configured AI model does not resolve")
+      return null
+    }
+    return match.model
   }
 
   /** The config on disk when there is a path; a read failure keeps the last good one. */

@@ -72,19 +72,26 @@ after the debounce, `final_only` holds them until a completion/question/permissi
 the batch. Pending batches are written to `auth-state/batches.json` and restored on the next start,
 so a restart does not drop them.
 
-A pass notification carries the assistant's own response text (`session.text.ended`) in full, in a
-code block, so the message says what the pass produced and not only that it ended. Nothing is
-truncated: both transports split a long message themselves (Discord at 2000 characters with the code
-fence kept valid, WhatsApp at 64 KiB by line). With a model configured, `aiProcessing` adds a short
-`summary:` above the full text — it never replaces it, so no paragraph is lost.
+A pass notification carries the assistant's own response text (`session.text.ended`) in full, so the
+message says what the pass produced and not only that it ended. Nothing is truncated: both transports
+split a long message themselves (Discord at 2000 characters, WhatsApp at 64 KiB by line).
+`session.step.ended` carries no answer text, so it notifies only when it names the files the step
+touched (`files: ...`); a step with neither text nor files is dropped instead of sent as a bare
+"finished a pass" headline. With a model configured, `aiProcessing` adds a short `summary:` above the
+full text — it never replaces it, so no paragraph is lost.
+
+A merged batch keeps each pass's first three substantive lines (240 characters each, repeated lines
+skipped) in one message, so a digest says what the passes did instead of one headline per pass.
 
 ## `aiProcessing`
 
 `enabled` (default `true`) plus `model: { providerID, modelID }`, which must name a model the host
 reports. Completion, error and pass text gets a three-line summary through the host's stateless
 `ctx.experimental.generate.text` call, printed as `summary: ...` above the full text; forms and
-permission prompts always pass through verbatim. When AI is off, the model is not in the host's
-list, or the call fails, the full text is relayed on its own.
+permission prompts always pass through verbatim. The configured ID is resolved the way
+`/relay model` resolved it: exact first, then a typed variant suffix or a unique prefix — an unknown
+or ambiguous ID relays the raw text. When AI is off, the model does not resolve, or the call fails
+(a failed call leaves a debug log line), the full text is relayed on its own.
 
 ## Transports
 

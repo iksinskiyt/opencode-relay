@@ -19,10 +19,25 @@ const everything = configSchema.parse({
 })
 
 describe("notify reducer", () => {
-  it("maps a pass completion to an envelope", () => {
-    const envelope = reduce({ type: "session.step.ended", data: { sessionID: "ses_1" } }, config)
+  it("maps a text pass completion to an envelope", () => {
+    const envelope = reduce(
+      { type: "session.text.ended", data: { sessionID: "ses_1", text: "renamed the router" } },
+      config,
+    )
     expect(envelope?.category).toBe("passCompleted")
     expect(envelope?.sessionID).toBe("ses_1")
+  })
+
+  it("keeps a tool-only pass when the step names the files it touched", () => {
+    const envelope = reduce(
+      { type: "session.step.ended", data: { sessionID: "ses_1", files: ["src/router.ts", "tests/notify.test.ts"] } },
+      config,
+      "fix the router",
+    )
+
+    expect(envelope?.text).toBe(
+      "Session 'fix the router' finished a pass\n\nfiles: src/router.ts, tests/notify.test.ts",
+    )
   })
 
   it("drops disabled categories and unknown events", () => {
@@ -36,7 +51,7 @@ describe("notify reducer", () => {
     expect(reduce({ type: "form.created", data: {} }, completion)?.category).toBe("questions")
     expect(reduce({ type: "permission.asked", data: {} }, completion)?.category).toBe("permissions")
     expect(reduce({ type: "session.execution.failed", data: {} }, completion)?.category).toBe("errors")
-    expect(reduce({ type: "session.step.ended", data: { sessionID: "s" } }, completion)).toBeNull()
+    expect(reduce({ type: "session.text.ended", data: { sessionID: "s", text: "done" } }, completion)).toBeNull()
     expect(reduce({ type: "session.execution.interrupted", data: {} }, completion)).toBeNull()
     expect(reduce({ type: "session.created", data: {} }, completion)).toBeNull()
   })
@@ -46,13 +61,12 @@ describe("notify reducer", () => {
     expect(reduce({ type: "session.execution.interrupted", data: {} }, important)?.category).toBe(
       "sessionInterrupted",
     )
-    expect(reduce({ type: "session.step.ended", data: { sessionID: "s" } }, important)).toBeNull()
+    expect(reduce({ type: "session.text.ended", data: { sessionID: "s", text: "done" } }, important)).toBeNull()
     expect(reduce({ type: "session.created", data: {} }, important)).toBeNull()
   })
 
   it("never falls back to the raw event type for a known category", () => {
     const events: Array<[string, string]> = [
-      ["session.step.ended", "finished a pass"],
       ["session.idle", "finished its task"],
       ["form.created", "has a question"],
       ["session.execution.failed", "hit an error"],
@@ -65,12 +79,19 @@ describe("notify reducer", () => {
       expect(text).toBe(`Session ses_1 ${happened}`)
       expect(text).not.toBe(type)
     }
+    expect(reduce({ type: "session.text.ended", data: { sessionID: "ses_1", text: "done" } }, everything)?.text).toBe(
+      "Session ses_1 finished a pass\n\ndone",
+    )
   })
 
   it("names the session by its title when the host knows one", () => {
-    expect(reduce({ type: "session.step.ended", data: { sessionID: "ses_1" } }, config, "fix the router")?.text).toBe(
-      "Session 'fix the router' finished a pass",
-    )
+    expect(
+      reduce(
+        { type: "session.text.ended", data: { sessionID: "ses_1", text: "renamed the router" } },
+        config,
+        "fix the router",
+      )?.text,
+    ).toBe("Session 'fix the router' finished a pass\n\nrenamed the router")
   })
 
   it("keeps the error message in the error one-liner", () => {
@@ -100,10 +121,13 @@ describe("notify reducer", () => {
     expect(body).toBe(`Session s finished a pass\n\n${text}`)
   })
 
-  it("stays a one-liner when the event carries no response text", () => {
-    expect(reduce({ type: "session.text.ended", data: { sessionID: "s" } }, config)?.text).toBe(
-      "Session s finished a pass",
-    )
+  it("drops a pass with no text and no files instead of a headline-only ping", () => {
+    // session.step.ended carries no text field at all: the bare "finished a pass" is the noise the
+    // chat used to get for every step
+    expect(reduce({ type: "session.step.ended", data: { sessionID: "s" } }, config)).toBeNull()
+    expect(reduce({ type: "session.step.ended", data: { sessionID: "s", files: [] } }, config)).toBeNull()
+    expect(reduce({ type: "session.text.ended", data: { sessionID: "s" } }, config)).toBeNull()
+    expect(reduce({ type: "session.text.ended", data: { sessionID: "s", text: "   " } }, config)).toBeNull()
   })
 
   it("carries the form and permission IDs a reply needs", () => {

@@ -213,6 +213,17 @@ function contentOf(category: Category, data: unknown): string | undefined {
 }
 
 /**
+ * `session.step.ended` carries no answer text (only `session.text.ended` does); the files it touched
+ * are the one piece of content it has, so a tool-only pass still says something.
+ */
+function stepFiles(data: unknown): string | undefined {
+  const files = record(data)?.["files"]
+  if (!Array.isArray(files)) return undefined
+  const paths = files.filter((file): file is string => typeof file === "string" && file !== "")
+  return paths.length === 0 ? undefined : `files: ${paths.join(", ")}`
+}
+
+/**
  * Whether `reduce` would turn this event into an envelope under this config. `parentID` is the
  * session's parent (`null`/absent for a root): with `orchestratorOnly` on, a child session — the
  * subagent an orchestrator spawned — never notifies. An unknown parentage relays.
@@ -244,7 +255,10 @@ export function reduce(
     field(event.data, "question") ??
     field(event.data, "action") ??
     happened
-  const content = contentOf(category, event.data)
+  const content =
+    contentOf(category, event.data) ?? (event.type === "session.step.ended" ? stepFiles(event.data) : undefined)
+  // a pass with neither answer text nor touched files is a bare "finished a pass" headline: no information
+  if (category === "passCompleted" && content === undefined) return null
   const text =
     event.type === "permission.replied"
       ? `${subject} permission decided: ${field(event.data, "reply") ?? "unknown"}`

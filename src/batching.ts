@@ -15,26 +15,27 @@ export interface PendingBatch {
   readonly items: Envelope[]
 }
 
-/** A merged batch stays a digest: a count plus one short line per pass, never a wall of repeats. */
-const DIGEST_LIMIT = 1_500
-const DIGEST_LINE_LIMIT = 120
+/** A merged batch stays one message, but each pass contributes its first few substantive lines. */
+const DIGEST_LIMIT = 4_000
+const DIGEST_LINES_PER_PASS = 3
+const DIGEST_LINE_LIMIT = 240
 
 /**
- * The first line of `text` that no earlier pass in the digest used: a batch of passes repeats the
- * same "Session … finished a pass" headline, so the body line is the part worth keeping.
+ * The first few lines of `text` that no earlier pass in the digest used: a batch of passes repeats
+ * the same "Session … finished a pass" headline, so the body lines are the part worth keeping.
  */
-function digestLine(text: string, seen: Set<string>): string {
+function digestLines(text: string, seen: Set<string>): string[] {
+  const lines: string[] = []
   for (const raw of text.split("\n")) {
     const flat = raw.replace(/\s+/g, " ").trim()
     if (flat === "") continue
-    const end = flat.search(/[.!?](?:\s|$)/)
-    const sentence = end < 0 ? flat : flat.slice(0, end + 1)
-    const short = sentence.length > DIGEST_LINE_LIMIT ? `${sentence.slice(0, DIGEST_LINE_LIMIT - 1)}…` : sentence
+    const short = flat.length > DIGEST_LINE_LIMIT ? `${flat.slice(0, DIGEST_LINE_LIMIT - 1)}…` : flat
     if (seen.has(short)) continue
     seen.add(short)
-    return short
+    lines.push(short)
+    if (lines.length === DIGEST_LINES_PER_PASS) break
   }
-  return ""
+  return lines
 }
 
 /** Several passes for one session as one compact message. */
@@ -44,10 +45,11 @@ function digest(items: readonly Envelope[]): string {
   const seen = new Set<string>()
   let size = header.length
   for (const item of items) {
-    const line = digestLine(item.text, seen)
-    if (line === "" || size + line.length + 3 > DIGEST_LIMIT) continue
-    size += line.length + 3
-    lines.push(`- ${line}`)
+    for (const line of digestLines(item.text, seen)) {
+      if (size + line.length + 3 > DIGEST_LIMIT) continue
+      size += line.length + 3
+      lines.push(`- ${line}`)
+    }
   }
   return lines.join("\n")
 }

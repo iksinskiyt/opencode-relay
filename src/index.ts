@@ -441,6 +441,9 @@ export default Plugin.define({
     // anchor a polling transport now, so the first tick already reads answers instead of history
     void relay.poll().catch((error: unknown) => log.warn({ error }, "initial poll failed"))
 
+    /** Assistant messages whose text already went out; their later `session.step.ended` adds nothing. */
+    const textRelayed = new Map<string, true>()
+
     void (async () => {
       for await (const event of ctx.event.subscribe({ signal: controller.signal })) {
         // the operator answered in the TUI or on another transport: every prompt for it is dead now,
@@ -484,6 +487,9 @@ export default Plugin.define({
         if (!notifiable(event, config, parentID)) continue
         const envelope = reduce(event, config, await titleOf(event), parentID)
         if (envelope === null) continue
+        // the answer already went out as text: the step.ended for that same message is a bare headline
+        if (event.type === "session.text.ended") remember(textRelayed, event.data.assistantMessageID, true)
+        if (event.type === "session.step.ended" && textRelayed.delete(event.data.assistantMessageID)) continue
         const out = batcher.push(await processEnvelope(processor, envelope), Date.now())
         persist()
         await send(out)

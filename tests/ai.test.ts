@@ -20,6 +20,8 @@ const ai = (enabled: boolean) =>
     ...example,
     aiProcessing: { enabled, model: { providerID: "prov", modelID: "mod" } },
   })
+const withModel = (providerID: string, modelID: string) =>
+  configSchema.parse({ ...example, aiProcessing: { enabled: true, model: { providerID, modelID } } })
 
 const available = [{ providerID: "prov", id: "mod" }]
 
@@ -103,6 +105,35 @@ describe("ai processor", () => {
     // an empty answer must not throw the known models away
     listed = []
     expect((await processEnvelope(processor, input)).text).toBe(`summary: summary\n\n${input.text}`)
+  })
+
+  it("resolves a fuzzy configured ID the way /relay model stored it", async () => {
+    // the live config names `muse-spark-1.3`; a host that reports a variant must still summarise
+    const host = [{ providerID: "opencode", id: "muse-spark-1.3" }]
+    const processor = new ModelProcessor(
+      withModel("opencode", "muse-spark-1.3-contributor"),
+      async () => host,
+      async ({ model }) => {
+        expect(model).toEqual({ providerID: "opencode", id: "muse-spark-1.3" })
+        return { text: "renamed the router" }
+      },
+    )
+    const input = envelope("passCompleted")
+
+    expect((await processEnvelope(processor, input)).text).toBe(`summary: renamed the router\n\n${input.text}`)
+  })
+
+  it("does not guess between two fuzzy matches", async () => {
+    const host = [
+      { providerID: "opencode", id: "muse-spark-1.3" },
+      { providerID: "opencode", id: "muse-spark-2.0" },
+    ]
+    const processor = new ModelProcessor(withModel("opencode", "muse-spark"), async () => host, async () => ({
+      text: "x",
+    }))
+    const input = envelope("passCompleted")
+
+    expect(await processEnvelope(processor, input)).toBe(input)
   })
 
   it("picks up a model set through config.json without a restart", async () => {

@@ -47,8 +47,24 @@ describe("PassBatcher", () => {
     expect(flushed[0]?.text.split("\n")).toEqual([
       "3 passes since last update",
       "- Session s1 finished a pass",
+      "- wrote the parser",
       "- ran the parser tests",
       "- rebuilt dist",
+    ])
+  })
+
+  it("carries up to three unseen lines per pass and still skips pure headlines", () => {
+    const batcher = create()
+    batcher.push(pass("a", "Session s1 finished a pass\n\nRenamed the router\nRan the tests\nBuilt dist"), 0)
+    // a pass that is only its headline adds nothing after the first one
+    batcher.push(pass("b", "Session s1 finished a pass"), 10)
+    const [flushed] = batcher.flush()
+
+    expect(flushed?.text.split("\n")).toEqual([
+      "2 passes since last update",
+      "- Session s1 finished a pass",
+      "- Renamed the router",
+      "- Ran the tests",
     ])
   })
 
