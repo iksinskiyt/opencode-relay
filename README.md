@@ -117,8 +117,8 @@ retry queues, dedupe). No daemon, no Docker, no database — the plugin host own
 
 ## Architecture
 
-`ctx.event.subscribe` → `notify.ts` (`reduce`: event → envelope) → batching → optional AI summary →
-`router.ts` (fan out to every live transport) → provider (`whatsapp.ts`, `discord.ts`). Inbound is the
+`ctx.event.subscribe` → `notify.ts` (`reduce`: event → envelope) → optional AI summary →
+batching → `router.ts` (fan out to every live transport) → provider (`whatsapp.ts`, `discord.ts`). Inbound is the
 same path backwards: provider → `interactions/inbound.ts` (command, prompt reply, form/permission) →
 the plugin host. One envelope, one router, pluggable transports: adding a
 transport changes no routing code.
