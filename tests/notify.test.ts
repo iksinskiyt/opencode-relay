@@ -169,6 +169,20 @@ describe("notify reducer", () => {
     )
   })
 
+  it("offers only once/reject when the host cannot save an always grant", () => {
+    const envelope = reduce(
+      {
+        type: "permission.asked",
+        data: { id: "per_1", sessionID: "ses_1", action: "read", resources: ["*"], save: [] },
+      },
+      config,
+    )
+
+    expect(envelope?.text).toContain('reply "once" or "reject"')
+    expect(envelope?.text).not.toContain('"once", "always"')
+    expect(envelope?.interaction).toEqual({ type: "permission", permissionID: "per_1", canAlways: false })
+  })
+
   it("reports a permission decided elsewhere, so the chat sees the answer", () => {
     const envelope = reduce(
       { type: "permission.replied", data: { sessionID: "ses_1", requestID: "per_1", reply: "always" } },

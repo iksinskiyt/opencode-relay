@@ -325,6 +325,7 @@ export default Plugin.define({
         type: interaction.type,
         ...(interaction.formID === undefined ? {} : { formID: interaction.formID }),
         ...(interaction.permissionID === undefined ? {} : { permissionID: interaction.permissionID }),
+        ...(interaction.canAlways === undefined ? {} : { canAlways: interaction.canAlways }),
       })
     }
 

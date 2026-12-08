@@ -174,6 +174,8 @@ export async function createTransports(
           configPath: configPath ?? "config.json",
           pairing: pairing(),
           transports: statuses,
+          log,
+          ...(deps.dedupe === undefined ? {} : { dedupe: deps.dedupe }),
           ...(sessions === undefined ? {} : { sessions }),
           ...(models === undefined ? {} : { models }),
           ...(replyPermission === undefined ? {} : { replyPermission }),

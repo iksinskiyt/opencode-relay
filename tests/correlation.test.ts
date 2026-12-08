@@ -138,6 +138,21 @@ describe("correlation store", () => {
     expect(reopened.list()).toHaveLength(0)
   })
 
+  it("resolves a prompt another host recorded after this store loaded", async () => {
+    const dir = await tempDir()
+    const hostA = await createCorrelationStore(dir)
+    const hostB = await createCorrelationStore(dir)
+
+    // B snapshotted an empty file at setup: the disk re-read is what lets its click resolve the prompt
+    await hostA.add(input())
+    expect(hostB.get("msg-1")?.messageID).toBe("msg-1")
+    expect(hostB.resolve("discord", "user-1", "chat-1")?.permissionID).toBe("per_1")
+
+    // A settled prompt elsewhere must not be answered by B either
+    await hostA.complete("msg-1")
+    expect(hostB.resolve("discord", "user-1", "chat-1")).toBeUndefined()
+  })
+
   it("records a notification by message ID and is idempotent on redelivery", async () => {
     const store = await createCorrelationStore(await tempDir())
     await store.recordNotification("whatsapp", "wam-1", "ses-9")

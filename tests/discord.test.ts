@@ -11,6 +11,7 @@ import {
   discordProvider,
   LINKED_TEXT,
   linkDiscord,
+  permissionButtons,
   QUESTION_CANCEL_ID,
   questionComponents,
   splitMessage,
@@ -326,6 +327,11 @@ describe("discordProvider", () => {
     expect(bodies[2]?.components).toBeUndefined()
     await live.stop()
     await forced.stop()
+  })
+
+  it("omits the Always button when the host offered no always", () => {
+    const row = permissionButtons(false) as Array<{ components: Array<{ custom_id?: string }> }>
+    expect(row[0]?.components.map((button) => button.custom_id)).toEqual(["relay:once", "relay:reject"])
   })
 
   it("renders question controls on a live gateway and keeps the typed fallback in the body", async () => {
@@ -970,6 +976,7 @@ describe("discordProvider gateway", () => {
     await flush()
 
     expect(test.inbound.map((message) => message.text)).toEqual(["always"])
+    expect(test.inbound[0]?.component).toBe(true)
     expect(String(JSON.parse(String(test.edits()[0]?.init.body)).content)).toContain("permission per_1")
     await test.provider.stop?.()
   })

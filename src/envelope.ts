@@ -17,6 +17,8 @@ export interface Interaction {
   readonly type: "form" | "permission"
   readonly formID?: string
   readonly permissionID?: string
+  /** Absent means offered; false when the host only honours once/reject (a scope-wide grant). */
+  readonly canAlways?: boolean
 }
 
 /** One option of a question field, as the form lists it. */
@@ -90,6 +92,8 @@ export interface InboundMessage {
   readonly selfChat: boolean
   /** The message this one quotes/replies to, when the transport reports it: anchors the answer. */
   readonly quotedID?: string
+  /** A button/select click rather than typed text: with no pending prompt it must not become a chat prompt. */
+  readonly component?: boolean
 }
 
 export interface Destination {

@@ -105,15 +105,15 @@ export function splitMessage(text: string, limit = DISCORD_MAX_CHARS): string[] 
 /**
  * Allow/Always/Reject row for a permission prompt. Discord only delivers button clicks over the
  * gateway, so the row is rendered while the gateway is live and `discord.buttons` stays as the
- * force-off switch.
+ * force-off switch. `always` is omitted when the host does not honour it for this request.
  */
-export function permissionButtons(): unknown[] {
+export function permissionButtons(always = true): unknown[] {
   return [
     {
       type: 1,
       components: [
         { type: 2, style: 3, label: "Allow once", custom_id: "relay:once" },
-        { type: 2, style: 2, label: "Always", custom_id: "relay:always" },
+        ...(always ? [{ type: 2, style: 2, label: "Always", custom_id: "relay:always" }] : []),
         { type: 2, style: 4, label: "Reject", custom_id: "relay:reject" },
       ],
     },
@@ -477,7 +477,11 @@ export function discordProvider({
     const deferredMs = Date.now() - started
     let reply: string
     let handledMs = 0
-    const text = interactionText(interaction) ?? questionAnswer(interaction) ?? componentText(interaction)
+    // a slash command is typed words; anything else is a button/select click, which must never
+    // become a fresh chat prompt when its prompt is gone
+    const command = interactionText(interaction)
+    const answer = command === undefined ? (questionAnswer(interaction) ?? componentText(interaction)) : undefined
+    const text = command ?? answer
     if (text === undefined) {
       reply = DISCORD_USAGE
     } else {
@@ -490,6 +494,7 @@ export function discordProvider({
             senderID,
             text,
             selfChat: false,
+            ...(answer === undefined ? {} : { component: true }),
           }),
         )
         // a host call that never resolves must not leave the answer unsent
@@ -523,7 +528,7 @@ export function discordProvider({
         buttons === true || gateway?.live() !== true
           ? undefined
           : envelope.interaction?.type === "permission"
-            ? permissionButtons()
+            ? permissionButtons(envelope.interaction.canAlways !== false)
             : envelope.interaction?.type === "form"
               ? questionComponents(envelope.question)
               : undefined

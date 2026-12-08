@@ -1,6 +1,8 @@
 import { existsSync } from "node:fs"
 import { rm } from "node:fs/promises"
 import { dirname, join } from "node:path"
+import type { Logger } from "pino"
+import type { DedupeStore } from "../dedupe.js"
 import { modelSettings, setModel, type ModelRef } from "../ai.js"
 import { clearDiscordTarget, disableWhatsapp } from "../config.js"
 import { CATEGORIES, type Category, type InboundMessage, type TransportStatus } from "../envelope.js"
@@ -53,6 +55,13 @@ export interface InboundDeps extends RelayCommandDeps {
   store: CorrelationStore
   /** Permission replies from the plugin host (`ctx.permission.reply`). */
   replyPermission?: (input: { sessionID: string; requestID: string; decision: Decision }) => Promise<void>
+  /**
+   * Cross-host inbound claim: several plugin hosts share one auth-state, so each sees the same
+   * message. Claiming the inbound ID on disk lets exactly one forward or answer it.
+   */
+  dedupe?: DedupeStore
+  /** Debug line when another host already claimed an inbound message. */
+  log?: Logger
 }
 
 /** What the `/relay` commands read; the chat command has no store and no fetch. */
@@ -98,6 +107,34 @@ export interface RelayCommandDeps {
  * linked device renders all of its own sends on one side, so the text has to say which session it is.
  */
 export async function handleInbound(message: InboundMessage, deps: InboundDeps): Promise<string | undefined> {
+  // Several hosts share auth-state and each sees the same inbound message. Claim its transport ID
+  // on disk before any forward or reply, so exactly one host handles it and the rest drop silently.
+  const key = `inbound:${deps.provider}:${message.id}`
+  if (deps.dedupe !== undefined && !deps.dedupe.claim(key)) {
+    deps.log?.debug({ id: message.id, provider: deps.provider }, "inbound already claimed by another host")
+    return undefined
+  }
+  try {
+    const reply = await handleInboundOnce(message, deps)
+    if (deps.dedupe !== undefined) {
+      // commit so a redelivery after the claim expires stays dropped; bookkeeping never fails a reply
+      try {
+        await deps.dedupe.first(key)
+      } catch {
+        // the reply already happened; the claim file alone still guards the near term
+      } finally {
+        deps.dedupe.release(key)
+      }
+    }
+    return reply
+  } catch (error) {
+    // unexpected failure before a reply: free the claim so another host can take the same message
+    deps.dedupe?.release(key)
+    throw error
+  }
+}
+
+async function handleInboundOnce(message: InboundMessage, deps: InboundDeps): Promise<string | undefined> {
   const text = message.text.trim()
   const answer = (body: string, sessionID?: string): Promise<string> => withIdentity(body, sessionID, deps)
   if (text.startsWith("/relay")) {
@@ -131,6 +168,10 @@ export async function handleInbound(message: InboundMessage, deps: InboundDeps):
     if (message.quotedID !== undefined) {
       const notification = deps.store.getNotification(message.quotedID)
       if (notification !== undefined) return forwardPrompt(text, deps, notification.sessionID)
+    }
+    // a button/select click with no live prompt is stale: never forward "once" as a chat prompt
+    if (message.component === true) {
+      return await answer("⌛ this prompt is already answered or expired; nothing left to answer")
     }
     return forwardPrompt(text, deps)
   }
@@ -775,7 +816,13 @@ async function replyPermission(
   if (reply === undefined) {
     throw new Error("permission replies need the plugin host (ctx.permission.reply)")
   }
-  await reply({ sessionID, requestID: permissionID, decision: decisionOf(text) })
+  const decision = decisionOf(text)
+  // the host offered no "always" for this request (a scope-wide grant): say so instead of a doomed reply
+  if (decision === "always" && pending.canAlways === false) {
+    throw new Error('the host does not offer "always" for this request; reply "once" or "reject"')
+  }
+  await reply({ sessionID, requestID: permissionID, decision })
+  deps.log?.debug({ requestID: permissionID, decision }, "permission replied through the host")
   return permissionID
 }
 

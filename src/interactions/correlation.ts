@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs"
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { tmpPath } from "../paths.js"
@@ -37,6 +38,8 @@ export interface PendingInteraction {
   status: "pending" | "resolved" | "expired"
   /** Form fields answered so far: a button fills one at a time, the form stays pending between. */
   partial?: Readonly<Record<string, PartialAnswer>>
+  /** False when the host offered no `always` for this permission (a scope-wide grant): absent means offered. */
+  canAlways?: boolean
 }
 
 export interface PendingInput {
@@ -49,6 +52,7 @@ export interface PendingInput {
   permissionID?: string
   type: InteractionType
   pair?: "provider" | "number" | "discord-target" | "discord-channel" | "discord-dm"
+  canAlways?: boolean
 }
 
 export interface CorrelationStore {
@@ -132,6 +136,31 @@ export async function createCorrelationStore(
   let queue: Promise<void> = Promise.resolve()
   let notificationQueue: Promise<void> = Promise.resolve()
 
+  /**
+   * Prompts recorded by another host sharing this auth-state: the in-memory snapshot is from setup,
+   * so a permission or form asked on a peer is otherwise invisible here and its answer gets forwarded
+   * as a fresh prompt. Merged on each lookup; terminal state and partial form answers win only when
+   * they do not clash with what this host holds.
+   */
+  const onDisk = (): PendingInteraction[] => {
+    try {
+      return JSON.parse(readFileSync(file, "utf8")) as PendingInteraction[]
+    } catch {
+      return []
+    }
+  }
+  const refresh = (): void => {
+    for (const peer of onDisk()) {
+      const local = records.get(peer.messageID)
+      if (local === undefined) {
+        records.set(peer.messageID, peer)
+        continue
+      }
+      if (local.status === "pending" && peer.status !== "pending") local.status = peer.status
+      if (peer.partial !== undefined) local.partial = { ...peer.partial, ...(local.partial ?? {}) }
+    }
+  }
+
   /** Same serialised tmp+rename pattern as prompts, in its own file so old state loads unchanged. */
   const saveNotifications = (): Promise<void> => {
     notificationQueue = notificationQueue.then(
@@ -212,16 +241,19 @@ export async function createCorrelationStore(
       if (input.formID !== undefined) record.formID = input.formID
       if (input.permissionID !== undefined) record.permissionID = input.permissionID
       if (input.pair !== undefined) record.pair = input.pair
+      if (input.canAlways !== undefined) record.canAlways = input.canAlways
       records.set(record.messageID, record)
       await save()
       return record
     },
 
     get(messageID) {
+      refresh()
       return records.get(messageID)
     },
 
     resolve(provider, externalUserID, chatID) {
+      refresh()
       return find(
         provider,
         externalUserID,
@@ -231,6 +263,7 @@ export async function createCorrelationStore(
     },
 
     lastExpired(provider, externalUserID, chatID) {
+      refresh()
       // a prompt past its expiry counts before the tick marks it, so a race never forwards an answer
       return find(
         provider,
@@ -285,6 +318,7 @@ export async function createCorrelationStore(
     },
 
     list() {
+      refresh()
       return [...records.values()]
     },
 

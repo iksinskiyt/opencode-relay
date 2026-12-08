@@ -55,6 +55,17 @@ function field(data: unknown, key: string): string | undefined {
   return typeof value === "string" && value !== "" ? value : undefined
 }
 
+/**
+ * Whether the host offered "always" for this permission. The request carries `save`, the resources
+ * an always answer would persist; an explicit empty list means nothing can be saved (a scope-wide
+ * grant such as `*`), so the host only honours once/reject. Absent keeps the older full set.
+ */
+function alwaysOffered(data: unknown): boolean {
+  const save = record(data)?.["save"]
+  if (!Array.isArray(save)) return true
+  return save.some((resource) => typeof resource === "string" && resource !== "")
+}
+
 /** `form.created` nests the prompt under `data.form`; `permission.asked` carries its own `id`. */
 function interactionOf(category: Category, data: unknown, form: unknown): Interaction | undefined {
   if (category === "questions") {
@@ -63,7 +74,8 @@ function interactionOf(category: Category, data: unknown, form: unknown): Intera
   }
   if (category === "permissions") {
     const permissionID = field(data, "id")
-    return permissionID === undefined ? undefined : { type: "permission", permissionID }
+    if (permissionID === undefined) return undefined
+    return { type: "permission", permissionID, ...(alwaysOffered(data) ? {} : { canAlways: false }) }
   }
   return undefined
 }
@@ -186,7 +198,11 @@ function permissionText(data: unknown, subject: string): string {
       if (typeof resource === "string" && resource !== "") lines.push(`Resource: ${resource}`)
     }
   }
-  lines.push('reply "once", "always" or "reject"')
+  lines.push(
+    alwaysOffered(data)
+      ? 'reply "once", "always" or "reject"'
+      : 'reply "once" or "reject" (the host offers no "always" for this request)',
+  )
   return lines.join("\n")
 }
 
