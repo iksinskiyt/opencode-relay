@@ -9,6 +9,7 @@ import type { Envelope, InboundMessage } from "../src/envelope.js"
 import { createCorrelationStore, type CorrelationStore } from "../src/interactions/correlation.js"
 import { type Decision, handleInbound, relayCommand, type RelayCommandDeps } from "../src/interactions/inbound.js"
 import { dispatched, notifiable, recentActivity, reduce } from "../src/notify.js"
+import { permissionButtons } from "../src/providers/discord.js"
 import { createTransports } from "../src/router.js"
 import { loadSelection, saveSelected } from "../src/selection.js"
 
@@ -226,5 +227,82 @@ describe("scenario: doubled messages", () => {
     })
     expect(await restarted.send(envelope("finished a pass"))).toHaveLength(0)
     await restarted.stop()
+  })
+})
+
+describe("scenario: wildcard permission", () => {
+  const asked = (data: Record<string, unknown> = {}) =>
+    reduce(
+      {
+        type: "permission.asked",
+        data: { id: "per_1", sessionID: "ses_1", action: "read", resources: ["*"], ...data },
+      },
+      config(),
+    )
+
+  /** The Discord row the provider builds for that envelope, as custom_ids. */
+  const buttonIDs = (envelope: Envelope): Array<string | undefined> => {
+    const row = permissionButtons(envelope.interaction?.canAlways !== false) as Array<{
+      components: Array<{ custom_id?: string }>
+    }>
+    return row[0]?.components.map((button) => button.custom_id) ?? []
+  }
+
+  it("offers only once/reject for an unsaveable grant, and refuses a typed always locally", async () => {
+    const envelope = asked({ save: [] })
+    expect(envelope?.text).toContain('reply "once" or "reject"')
+    expect(envelope?.text).not.toContain('"once", "always"')
+    expect(envelope?.interaction).toEqual({ type: "permission", permissionID: "per_1", canAlways: false })
+    expect(buttonIDs(envelope as Envelope)).toEqual(["relay:once", "relay:reject"])
+
+    // the record index.ts writes for the delivered prompt carries the refusal
+    const dir = await tempDir()
+    const calls: Array<{ sessionID: string; requestID: string; decision: Decision }> = []
+    const d = {
+      store: await createCorrelationStore(dir),
+      provider: "discord",
+      configPath: join(dir, "config.json"),
+      selected: {},
+      sessions: async () => [{ id: "ses_1", title: "fixer" }],
+      replyPermission: async (input: { sessionID: string; requestID: string; decision: Decision }) => {
+        calls.push(input)
+      },
+    }
+    await d.store.add({
+      provider: "discord",
+      externalUserID: "me@s.whatsapp.net",
+      chatID: "me@s.whatsapp.net",
+      messageID: "msg-1",
+      sessionID: "ses_1",
+      type: "permission",
+      permissionID: "per_1",
+      canAlways: false,
+    })
+    const inbox = (text: string): InboundMessage => ({
+      id: `in-${text}`,
+      chatID: "me@s.whatsapp.net",
+      senderID: "me@s.whatsapp.net",
+      text,
+      selfChat: true,
+    })
+
+    const refused = (await handleInbound(inbox("always"), d)) ?? ""
+
+    // no host call, and the prompt is still answerable
+    expect(calls).toEqual([])
+    expect(refused).toContain('reply "once" or "reject"')
+    expect(d.store.get("msg-1")?.status).toBe("pending")
+
+    const answered = (await handleInbound(inbox("once"), d)) ?? ""
+
+    expect(calls).toEqual([{ sessionID: "ses_1", requestID: "per_1", decision: "once" }])
+    expect(answered).toContain("permission per_1 answered")
+  })
+
+  it("keeps the full once/always/reject offer when the payload has no save list", () => {
+    const envelope = asked()
+    expect(envelope?.text).toContain('reply "once", "always" or "reject"')
+    expect(envelope?.interaction).toEqual({ type: "permission", permissionID: "per_1" })
+    expect(buttonIDs(envelope as Envelope)).toEqual(["relay:once", "relay:always", "relay:reject"])
   })
 })

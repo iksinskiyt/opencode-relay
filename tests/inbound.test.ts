@@ -10,6 +10,7 @@ import { createCorrelationStore, type PendingInput } from "../src/interactions/c
 import { type Decision, type GroupResult, handleInbound, type InboundDeps } from "../src/interactions/inbound.js"
 import type { FormApi, FormFieldView } from "../src/pairing.js"
 import { getPreferences } from "../src/preferences.js"
+import { componentText } from "../src/providers/discord-gateway.js"
 import { loadListing, loadSelection, saveListing, saveSelected } from "../src/selection.js"
 
 interface Call {
@@ -854,6 +855,18 @@ describe("cross-host inbound claim", () => {
     return { hostA: await createDedupeStore(dir), hostB: await createDedupeStore(dir) }
   }
 
+  /**
+   * Two full hosts on one data dir: each has its own correlation store and claim files, both read
+   * and write the same disk, the way two plugin hosts on one auth-state actually run.
+   */
+  const twoHosts = async () => {
+    const dir = await mkdtemp(join(tmpdir(), "relay-claim-"))
+    const path = join(dir, "config.json")
+    await copyFile(new URL("../examples/config.example.json", import.meta.url), path)
+    const host = async () => ({ store: await createCorrelationStore(dir), dedupe: await createDedupeStore(dir) })
+    return { hostA: await host(), hostB: await host(), path }
+  }
+
   it("handles the same inbound message once across two hosts", async () => {
     const { hostA, hostB } = await hosts()
     const { forms } = formRecorder()
@@ -906,9 +919,79 @@ describe("cross-host inbound claim", () => {
     await handleInbound(msg, { ...base, prompt: second.prompt, dedupe: hostB })
     expect(second.calls).toEqual([{ sessionID: "ses_1", text: "hello" }])
   })
+
+  it("forwards one inbound message once when two hosts share the data dir", async () => {
+    const { hostA, hostB, path } = await twoHosts()
+    const { forms } = formRecorder()
+    const first = recorder3()
+    const second = recorder3()
+    const base = await deps(forms, path)
+    const msg = { ...message("hello"), id: "m-1" }
+
+    // both hosts see the same message at once: the disk claim decides, before either forwards
+    await Promise.all([
+      handleInbound(msg, { ...base, ...hostA, selected: { sessionID: "ses_1" }, prompt: first.prompt }),
+      handleInbound(msg, { ...base, ...hostB, selected: { sessionID: "ses_1" }, prompt: second.prompt }),
+    ])
+
+    expect([...first.calls, ...second.calls]).toEqual([{ sessionID: "ses_1", text: "hello" }])
+  })
+
+  it("answers one permission click once when two hosts share the data dir", async () => {
+    const { hostA, hostB, path } = await twoHosts()
+    const { forms } = formRecorder()
+    const first = recorder2()
+    const second = recorder2()
+    const base = await deps(forms, path)
+    await hostA.store.add(prompt({ type: "permission", formID: undefined, permissionID: "per_1" }))
+    const click = { ...message("once"), id: "m-click", component: true }
+
+    const winner = await handleInbound(click, {
+      ...base,
+      ...hostA,
+      selected: { sessionID: "ses_1" },
+      replyPermission: first.replyPermission,
+    })
+    const loser = await handleInbound(click, {
+      ...base,
+      ...hostB,
+      selected: { sessionID: "ses_1" },
+      replyPermission: second.replyPermission,
+    })
+
+    expect(first.calls).toEqual([{ sessionID: "ses_1", requestID: "per_1", decision: "once" }])
+    expect(second.calls).toEqual([])
+    expect(winner).toContain("permission per_1 answered")
+    expect(loser).toBeUndefined()
+  })
+
+  it("processes permission answers with different IDs on their own host", async () => {
+    const { hostA, hostB, path } = await twoHosts()
+    const { forms } = formRecorder()
+    const first = recorder2()
+    const second = recorder2()
+    const base = await deps(forms, path)
+    await hostA.store.add(prompt({ type: "permission", formID: undefined, permissionID: "per_1" }))
+    await hostA.store.add(
+      prompt({ messageID: "msg-2", type: "permission", formID: undefined, permissionID: "per_2" }),
+    )
+
+    // each click quotes its own prompt, so both land on the permission they name
+    await handleInbound(
+      { ...message("once", "msg-1"), id: "m-1" },
+      { ...base, ...hostA, selected: { sessionID: "ses_1" }, replyPermission: first.replyPermission },
+    )
+    await handleInbound(
+      { ...message("yes", "msg-2"), id: "m-2" },
+      { ...base, ...hostB, selected: { sessionID: "ses_1" }, replyPermission: second.replyPermission },
+    )
+
+    expect(first.calls).toEqual([{ sessionID: "ses_1", requestID: "per_1", decision: "once" }])
+    expect(second.calls).toEqual([{ sessionID: "ses_1", requestID: "per_2", decision: "once" }])
+  })
 })
 
-describe("permission buttons never become chat prompts", () => {
+describe("permission buttons", () => {
   it("does not forward a stale button decision as a chat prompt", async () => {
     const { forms } = formRecorder()
     const host = recorder3()
@@ -945,5 +1028,49 @@ describe("permission buttons never become chat prompts", () => {
     expect(host.calls).toEqual([{ sessionID: "ses_1", requestID: "per_1", decision: "once" }])
     expect(reply).toContain("permission per_1 answered")
     expect(d.store.get("msg-1")?.status).toBe("resolved")
+  })
+
+  it("answers a once, always and reject click through the host and settles the prompt", async () => {
+    for (const [customID, decision] of [
+      ["relay:once", "once"],
+      ["relay:always", "always"],
+      ["relay:reject", "reject"],
+    ] as const) {
+      const { forms } = formRecorder()
+      const host = recorder2()
+      const d = { ...(await deps(forms)), replyPermission: host.replyPermission }
+      await d.store.add(prompt({ type: "permission", formID: undefined, permissionID: "per_1" }))
+      // exactly what discord.ts hands to handleInbound for a button interaction
+      const text = componentText({ id: "i1", type: 3, token: "t", data: { custom_id: customID } })
+
+      const reply = (await handleInbound({ ...message(text ?? ""), component: true }, d)) ?? ""
+
+      expect(text).toBe(decision)
+      expect(host.calls).toEqual([{ sessionID: "ses_1", requestID: "per_1", decision }])
+      expect(reply).toContain("permission per_1 answered")
+      expect(d.store.get("msg-1")?.status).toBe("resolved")
+    }
+  })
+
+  it("says the permission was not answered when the host rejects the decision", async () => {
+    const { forms } = formRecorder()
+    const calls: Array<{ sessionID: string; requestID: string; decision: Decision }> = []
+    const d = {
+      ...(await deps(forms)),
+      replyPermission: async (input: { sessionID: string; requestID: string; decision: Decision }) => {
+        calls.push(input)
+        throw new Error("host refused the decision")
+      },
+    }
+    await d.store.add(prompt({ type: "permission", formID: undefined, permissionID: "per_1" }))
+    const text = componentText({ id: "i1", type: 3, token: "t", data: { custom_id: "relay:once" } })
+
+    const reply = (await handleInbound({ ...message(text ?? ""), component: true }, d)) ?? ""
+
+    expect(calls).toHaveLength(1)
+    expect(reply).toContain("not answered")
+    expect(reply).not.toContain("✅")
+    // a failed reply keeps the prompt answerable, so the user can try another decision
+    expect(d.store.get("msg-1")?.status).toBe("pending")
   })
 })

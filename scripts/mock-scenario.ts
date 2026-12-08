@@ -16,6 +16,8 @@ import { createCorrelationStore } from "../src/interactions/correlation.js"
 import { type Decision, handleInbound, relayCommand } from "../src/interactions/inbound.js"
 import { dispatched, notifiable, recentActivity, reduce } from "../src/notify.js"
 import { resolvePaths } from "../src/paths.js"
+import { permissionButtons } from "../src/providers/discord.js"
+import { componentText } from "../src/providers/discord-gateway.js"
 import { createTransports } from "../src/router.js"
 
 const example = JSON.parse(
@@ -178,6 +180,205 @@ await run("doubled messages send once", async () => {
   const afterRestart = await restarted.send(envelope("finished a pass"))
   check("duplicate skipped after a restart", afterRestart.length === 0)
   await restarted.stop()
+})
+
+const callback = (text: string, id: string, quotedID?: string) => ({
+  id,
+  chatID: "me@s.whatsapp.net",
+  senderID: "me@s.whatsapp.net",
+  text,
+  selfChat: true,
+  ...(quotedID === undefined ? {} : { quotedID }),
+})
+
+await run("two hosts on one auth-state forward and answer each inbound message once", async () => {
+  const dir = await tempDir()
+  // separate stores and claim files per host, one disk: the live layout
+  const host = async () => ({ store: await createCorrelationStore(dir), dedupe: await createDedupeStore(dir) })
+  const a = await host()
+  const b = await host()
+  const base = {
+    provider: "whatsapp",
+    configPath: join(dir, "config.json"),
+    sessions: async () => [{ id: "ses_1", title: "fixer" }],
+  }
+
+  // the same inbound message reaches both hosts at once: exactly one forward
+  const forwards: string[] = []
+  const forward = async (input: { text: string }) => {
+    forwards.push(input.text)
+  }
+  await Promise.all([
+    handleInbound(callback("hello", "m-1"), { ...base, ...a, selected: {}, prompt: forward }),
+    handleInbound(callback("hello", "m-1"), { ...base, ...b, selected: {}, prompt: forward }),
+  ])
+  check("exactly one forward", forwards.length === 1, JSON.stringify(forwards))
+
+  // the same button answer reaches both hosts: one ctx.permission.reply, the loser stays silent
+  await a.store.add({
+    provider: "whatsapp",
+    externalUserID: "me@s.whatsapp.net",
+    chatID: "me@s.whatsapp.net",
+    messageID: "relay-1",
+    sessionID: "ses_1",
+    type: "permission",
+    permissionID: "per_1",
+  })
+  const replies: string[] = []
+  const reply = async (input: { requestID: string; decision: string }) => {
+    replies.push(`${input.requestID}:${input.decision}`)
+  }
+  const click = callback("once", "m-click", "relay-1")
+  const winner = await handleInbound(
+    { ...click, component: true },
+    { ...base, ...a, selected: {}, replyPermission: reply },
+  )
+  const loser = await handleInbound(
+    { ...click, component: true },
+    { ...base, ...b, selected: {}, replyPermission: reply },
+  )
+  check("one permission reply", replies.join(",") === "per_1:once", JSON.stringify(replies))
+  check("loser silent", loser === undefined)
+  check("winner confirms", winner?.includes("permission per_1 answered") ?? false, String(winner))
+
+  // distinct IDs are distinct messages: each host answers its own
+  for (const id of ["per_3", "per_4"]) {
+    await a.store.add({
+      provider: "whatsapp",
+      externalUserID: "me@s.whatsapp.net",
+      chatID: "me@s.whatsapp.net",
+      messageID: `relay-${id}`,
+      sessionID: "ses_1",
+      type: "permission",
+      permissionID: id,
+    })
+  }
+  const distinct: string[] = []
+  const answer = async (input: { requestID: string }) => {
+    distinct.push(input.requestID)
+  }
+  await handleInbound(callback("once", "m-3", "relay-per_3"), { ...base, ...a, selected: {}, replyPermission: answer })
+  await handleInbound(callback("reject", "m-4", "relay-per_4"), { ...base, ...b, selected: {}, replyPermission: answer })
+  check("distinct answers both processed", distinct.join(",") === "per_3,per_4", JSON.stringify(distinct))
+})
+
+await run("permission buttons answer truthfully", async () => {
+  const dir = await tempDir()
+  const store = await createCorrelationStore(dir)
+  const deps = {
+    store,
+    provider: "discord",
+    configPath: join(dir, "config.json"),
+    selected: {},
+    sessions: async () => [{ id: "ses_1", title: "fixer" }],
+    prompt: async () => undefined,
+  }
+
+  for (const [customID, decision] of [
+    ["relay:once", "once"],
+    ["relay:always", "always"],
+    ["relay:reject", "reject"],
+  ] as const) {
+    const messageID = `msg-${decision}`
+    await store.add({
+      provider: "discord",
+      externalUserID: "me@s.whatsapp.net",
+      chatID: "me@s.whatsapp.net",
+      messageID,
+      sessionID: "ses_1",
+      type: "permission",
+      permissionID: `per_${decision}`,
+    })
+    const calls: string[] = []
+    const text = componentText({ id: "i", type: 3, token: "t", data: { custom_id: customID } })
+    const answer = await handleInbound(callback(text ?? "", `m-${decision}`, messageID), {
+      ...deps,
+      replyPermission: async (input: { sessionID: string; requestID: string; decision: string }) => {
+        calls.push(`${input.sessionID}|${input.requestID}|${input.decision}`)
+      },
+    })
+    check(`${decision} click reaches the host`, calls.join(",") === `ses_1|per_${decision}|${decision}`, calls.join(","))
+    check(`${decision} record settled`, store.get(messageID)?.status === "resolved", String(store.get(messageID)?.status))
+    check(`${decision} answer claims success`, answer?.includes(`permission per_${decision} answered`) ?? false, String(answer))
+  }
+
+  // the host refuses the reply: no success claim, the prompt stays answerable
+  await store.add({
+    provider: "discord",
+    externalUserID: "me@s.whatsapp.net",
+    chatID: "me@s.whatsapp.net",
+    messageID: "msg-refused",
+    sessionID: "ses_1",
+    type: "permission",
+    permissionID: "per_refused",
+  })
+  const failed = await handleInbound(callback("once", "m-refused", "msg-refused"), {
+    ...deps,
+    replyPermission: async () => {
+      throw new Error("host refused the decision")
+    },
+  })
+  check("rejected reply is not called success", failed?.includes("not answered") ?? false, String(failed))
+  check("rejected reply claims no ✅", failed?.includes("✅") === false, String(failed))
+  check("rejected reply stays pending", store.get("msg-refused")?.status === "pending", String(store.get("msg-refused")?.status))
+})
+
+await run("wildcard permission offers once/reject only", async () => {
+  const questioned = (data: Record<string, unknown>) =>
+    reduce(
+      { type: "permission.asked", data: { id: "per_1", sessionID: "ses_1", action: "read", resources: ["*"], ...data } },
+      config(),
+      "fixer",
+    )
+  const buttons = (envelope: NonNullable<ReturnType<typeof questioned>>) => {
+    const row = permissionButtons(envelope.interaction?.canAlways !== false) as Array<{
+      components: Array<{ custom_id?: string }>
+    }>
+    return row[0]?.components.map((button) => button.custom_id).join(",") ?? ""
+  }
+
+  const wildcard = questioned({ save: [] })
+  check("wildcard text offers once or reject", wildcard?.text.includes('reply "once" or "reject"') ?? false, String(wildcard?.text))
+  check("wildcard text offers no always", wildcard?.text.includes('"once", "always"') === false, String(wildcard?.text))
+  check("wildcard interaction refuses always", wildcard?.interaction?.canAlways === false)
+  check("wildcard buttons omit Always", wildcard !== null && buttons(wildcard) === "relay:once,relay:reject", wildcard === null ? "no envelope" : buttons(wildcard))
+
+  const dir = await tempDir()
+  const store = await createCorrelationStore(dir)
+  const calls: string[] = []
+  const reply = async (input: { requestID: string; decision: string }) => {
+    calls.push(`${input.requestID}:${input.decision}`)
+  }
+  const deps = {
+    store,
+    provider: "discord",
+    configPath: join(dir, "config.json"),
+    selected: {},
+    sessions: async () => [{ id: "ses_1", title: "fixer" }],
+    replyPermission: reply,
+  }
+  await store.add({
+    provider: "discord",
+    externalUserID: "me@s.whatsapp.net",
+    chatID: "me@s.whatsapp.net",
+    messageID: "relay-wild",
+    sessionID: "ses_1",
+    type: "permission",
+    permissionID: "per_1",
+    canAlways: false,
+  })
+
+  const refused = await handleInbound(callback("always", "m-always", "relay-wild"), deps)
+  check("typed always never reaches the host", calls.length === 0, JSON.stringify(calls))
+  check("typed always names the valid decisions", refused?.includes('reply "once" or "reject"') ?? false, String(refused))
+  check("typed always keeps the prompt pending", store.get("relay-wild")?.status === "pending")
+
+  await handleInbound(callback("once", "m-once", "relay-wild"), deps)
+  check("the offered decision still lands", calls.join(",") === "per_1:once", JSON.stringify(calls))
+
+  const full = questioned({})
+  check("save absent keeps the full offer", full?.text.includes('reply "once", "always" or "reject"') ?? false, String(full?.text))
+  check("save absent keeps the Always button", full !== null && buttons(full) === "relay:once,relay:always,relay:reject", full === null ? "no envelope" : buttons(full))
 })
 
 if (failures.length > 0) {
