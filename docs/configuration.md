@@ -83,7 +83,42 @@ full text — it never replaces it, so no paragraph is lost.
 A merged batch keeps each pass's first three substantive lines (240 characters each, repeated lines
 skipped) in one message, so a digest says what the passes did instead of one headline per pass.
 
-## `aiProcessing`
+## `presence`
+
+At-desk suppression: hold notifications while you are already looking at the machine, and pull them
+back with `/relay missed`.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `presence.enabled` | `false` | `true` turns suppression on; off sends everything as before |
+| `presence.idleSeconds` | `300` | OS idle below this many seconds means you are at the desk |
+| `presence.tuiSeconds` | `120` | a recent `/relay` command or answered prompt also counts as at the desk |
+| `presence.punchThrough` | `["errors","permissions","questions"]` | categories that always send |
+| `presence.phoneLink.enabled` | `false` | reserved for a Phone Link proximity signal; not wired yet |
+
+A notification is held when either the operating system reports keyboard/mouse input within
+`idleSeconds`, or a handled `/relay` command / answered form or permission prompt is within
+`tuiSeconds`. Anything in `punchThrough` ignores both rules and always sends. If idle detection
+fails (non-Windows host, FFI unavailable) the notification sends: suppression fails open, with a
+debug log line only. The OS idle clock is read with raw `bun:ffi` (`user32!GetLastInputInfo` plus
+`kernel32!GetTickCount`), polled at most every 30 seconds in an unref'd timer the plugin owns.
+
+TUI activity is in-memory only: each plugin host tracks its own commands and answers, so a host that
+has not seen a recent command may still suppress from the OS idle clock. The phone-link switch is
+config shape only — this build has no reliable zero-dependency probe for Phone Link's connection
+state, so it reports nothing and never suppresses; leave it `false`.
+
+Every held notification is written to `auth-state/held.json` (tmp+rename, like the batch store) so a
+restart does not eat it. The buffer keeps the newest 20 per session, caps each item's text at 2000
+characters, and drops items older than seven days. Read it with `/relay missed [n]` (default 5),
+newest first, showing session, category and the first lines; reading keeps the items (pull-only, no
+auto-flush and no discard command), and punch-through notifications never enter the buffer.
+
+`orchestratorOnly` child outputs are held too: a subagent's silenced events are reduced and kept in
+the same buffer instead of dropped, so `/relay missed` returns what the chat never saw. They are
+never sent.
+
+
 
 `enabled` (default `true`) plus `model: { providerID, modelID }`, which must name a model the host
 reports. Completion, error and pass text gets a three-line summary through the host's stateless
@@ -166,6 +201,7 @@ own chat or a paired sender.
 /relay unpair [whatsapp|discord]
 /relay group
 /relay send <path> [caption]
+/relay missed [n]
 /relay help
 ```
 
@@ -195,6 +231,11 @@ working directory. The tool is not filtered by the notification preset or `orche
 asked for that send, so it goes out even when routine notifications are off. Typing `/relay send
 <path>` and dropping the file in `auth-state/outbox/` still work, and are the fallbacks for a host
 where the agent cannot call the tool.
+
+`/relay missed [n]` prints the newest suppressed notifications (default 5), newest first, each with
+its session, category and first lines. Listing keeps them: there is no auto-flush and no clear
+command; an item leaves the buffer when the seven-day TTL drops it. It works typed in the TUI, over a
+transport, and as a Discord slash subcommand.
 
 `/relay help` prints every subcommand with a one-line purpose, plus the current provider, preset,
 mode and model, so a phone user can find the next step without the docs. Any unknown subcommand

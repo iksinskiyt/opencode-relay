@@ -211,12 +211,42 @@ describe("/relay chat command", () => {
     expect(await run("send")).toBe("usage: /relay send <path> [caption]")
   })
 
+  it("lists held outputs for /relay missed and keeps them", async () => {
+    const { deps, run } = await harness()
+    const asked: number[] = []
+    deps.held = {
+      list: async (limit) => {
+        asked.push(limit)
+        return [
+          { at: Date.UTC(2026, 11, 9, 14, 2), category: "errors", text: "build failed\nstack line", sessionID: "ses_1" },
+          { at: Date.UTC(2026, 11, 9, 13, 0), category: "passCompleted", text: "finished", sessionID: "ses_2" },
+        ].slice(0, limit)
+      },
+    }
+
+    const text = await run("missed")
+    expect(text).toContain("held outputs")
+    expect(text).toContain("errors · ses_1")
+    expect(text).toContain("build failed")
+    expect(asked).toEqual([5])
+
+    // asking again lists them again: /relay missed is pull-only, it never consumes
+    expect(await run("missed 1")).toContain("ses_1")
+    expect(asked).toEqual([5, 1])
+  })
+
+  it("says so when no buffer is wired into the host", async () => {
+    const { run } = await harness()
+
+    expect(await run("missed")).toBe("missed outputs are unavailable in this host")
+  })
+
   it("answers help with every subcommand and the current values", async () => {
     const { run } = await harness()
 
     const text = await run("help")
 
-    for (const name of ["status", "sessions", "select", "notifications", "model", "pair", "group", "send", "help"]) {
+    for (const name of ["status", "sessions", "select", "notifications", "model", "pair", "group", "send", "missed", "help"]) {
       expect(text).toContain(`/relay ${name}`)
     }
     expect(text).toContain("current: provider whatsapp, preset all, mode batch, model none")

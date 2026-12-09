@@ -126,6 +126,7 @@ export const RELAY_SUBCOMMANDS = [
   "invite",
   "group",
   "send",
+  "missed",
   "help",
 ]
 
@@ -140,6 +141,7 @@ const SUB_OPTIONS: Readonly<Record<string, readonly (readonly [string, string?])
   model: [["provider_id"], ["model_id"]],
   // path and caption are free text: the relay rejoins the words it finds a file for
   send: [["path"], ["caption"]],
+  missed: [["count"]],
   pair: [["provider"]],
   unpair: [["provider"]],
   invite: [["provider"]],
@@ -275,6 +277,9 @@ export function commandsBody(): unknown[] {
         sub("send", "Send an image file from the host", [
           option("path", "Absolute file path (png, jpg, jpeg, gif or webp)", true),
           option("caption", "Caption under the image"),
+        ]),
+        sub("missed", "Recent notifications held while you were at the desk", [
+          option("count", "How many to list (default 5)"),
         ]),
         sub("help", "Every subcommand with its purpose"),
       ],

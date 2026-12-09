@@ -10,6 +10,7 @@ import { createCommand, type CommandDeps } from "./command.js"
 import { loadConfig } from "./config.js"
 import { createContentGuard, createDedupeStore } from "./dedupe.js"
 import type { Envelope } from "./envelope.js"
+import { createHeldStore } from "./held.js"
 import { loadImage } from "./image.js"
 import { createCorrelationStore } from "./interactions/correlation.js"
 import { relayCommand } from "./interactions/inbound.js"
@@ -17,6 +18,7 @@ import { identity, notifiable, reduce, sessionIDOf, dispatched, recentActivity, 
 import { createOutbox, OUTBOX } from "./outbox.js"
 import { handlePairReply, type FormApi, type PairingDeps } from "./pairing.js"
 import { pluginRoot, resolvePaths, withinRoots } from "./paths.js"
+import { createPresence } from "./presence.js"
 import { gatewayState } from "./providers/discord.js"
 import { closeHint } from "./providers/discord-gateway.js"
 import { createTransports, type Delivered, type Relay, relayGroup } from "./router.js"
@@ -96,6 +98,9 @@ export default Plugin.define({
 
     const dataDir = paths.dataDir
     const configPath = paths.configPath
+    const presence = createPresence(config, log)
+    const held = await createHeldStore(dataDir, log)
+    const stopPresence = presence.start()
     // a reload in one process must tear the previous loop down, not leave two subscribers sending
     const previous = active
     active = undefined
@@ -165,6 +170,8 @@ export default Plugin.define({
       },
       image: (input) => sendImageEnvelope(input),
       inspect: readActivity,
+      held,
+      activity: () => presence.touched(),
       // shortcut: CommandDefinition.execute returns void, so the answer arrives as a session
       // message; switch to a returned content channel when the plugin API grows one
       reply: async (message) => {
@@ -199,6 +206,8 @@ export default Plugin.define({
       // resolved on first use: the transports this fans out to are created by this very call
       sendImage: (input) => sendImageEnvelope(input),
       inspect: readActivity,
+      held,
+      activity: () => presence.touched(),
     })
     // the registrations above are now live: attach what only exists once the transports are up
     relayDeps.transports = relay.statuses
@@ -397,8 +406,26 @@ export default Plugin.define({
       return `sent ${image.name} to ${names.join(" + ")}`
     }
 
+    /**
+     * Notification fan-out with the presence gate. A suppressed envelope goes to the held buffer
+     * instead of the transports; image/outbox sends bypass this and always go out.
+     */
     const send = async (envelopes: readonly Envelope[]): Promise<void> => {
-      for (const envelope of envelopes) await deliver(envelope)
+      for (const envelope of envelopes) {
+        if (!presence.deliver(envelope.category)) {
+          await held.hold({
+            category: envelope.category,
+            text: envelope.text,
+            ...(envelope.sessionID === undefined || envelope.sessionID === "" ? {} : { sessionID: envelope.sessionID }),
+          })
+          log.debug(
+            { id: envelope.id, category: envelope.category, sessionID: envelope.sessionID },
+            "notification held: user at the desk",
+          )
+          continue
+        }
+        await deliver(envelope)
+      }
     }
 
     // dropped images go out on the same tick as retries and polling: no watcher, no extra process
@@ -449,6 +476,9 @@ export default Plugin.define({
       for await (const event of ctx.event.subscribe({ signal: controller.signal })) {
         // the operator answered in the TUI or on another transport: every prompt for it is dead now,
         // so the next free text in chat is a prompt again instead of a stale permission answer
+        if (event.type === "permission.replied" || event.type === "form.replied" || event.type === "form.cancelled") {
+          presence.touched()
+        }
         if (event.type === "permission.replied") await store.settlePermission(event.data.requestID)
         if (event.type === "form.replied" || event.type === "form.cancelled") {
           if (event.type === "form.replied") {
@@ -483,6 +513,18 @@ export default Plugin.define({
             await send(out)
             schedule()
           }
+          // a silenced child output is still information: reduce it past the orchestrator gate and
+          // hold it (never send) so /relay missed can return what the chat never saw
+          const silent = reduce(event, config, await titleOf(event), undefined)
+          if (silent !== null) {
+            await held.hold({
+              category: silent.category,
+              text: silent.text,
+              ...(silent.sessionID === undefined || silent.sessionID === ""
+                ? {}
+                : { sessionID: silent.sessionID }),
+            })
+          }
           continue
         }
         if (!notifiable(event, config, parentID)) continue
@@ -502,8 +544,10 @@ export default Plugin.define({
 
     const cleanup = async (): Promise<void> => {
       controller.abort()
+      stopPresence()
       if (timer !== undefined) clearTimeout(timer)
       clearInterval(interval)
+      await held.stop()
       await batches.stop()
       await dedupe.stop()
       await relay.stop()

@@ -36,6 +36,9 @@ That first line is the point: one chat can carry several sessions, and every mes
 - **Images either way**: `/relay send <path> [caption]`, or drop a png/jpg in `auth-state/outbox/`
   and the next tick sends it - Discord as an attachment, WhatsApp as an image message.
 - **AI on top, optional**: a short `summary:` above the full text, never instead of it.
+- **At-desk quiet (opt-in)**: while the OS or a recent relay command shows you are already at the
+  keyboard, routine notifications are held; errors, permissions and questions always punch through.
+  `/relay missed` brings the held ones back, newest first.
 
 On-call features (rotation, escalation, quiet hours) are the direction of travel, not shipped code.
 
@@ -89,6 +92,7 @@ native slash command with descriptions, required flags and choices.
 | `/relay unpair [whatsapp\|discord]` | log out and drop that transport's credentials or target |
 | `/relay group` | create or reuse the WhatsApp group notifications go to |
 | `/relay send <path> [caption]` | send one image file (png/jpg/jpeg/gif/webp) to the link |
+| `/relay missed [n]` | notifications held while you were at the desk, newest first |
 | `/relay help` | every subcommand plus current values |
 
 CLI, for the terminal: `opencode-relay status | doctor | pair | config`. The details, including the
@@ -105,6 +109,7 @@ annotated starting point; the full key table lives in
 {
   "provider": "whatsapp",              // default transport name, reported by /relay status
   "notifications": { "preset": "all", "passes": { "mode": "batch" } },
+  "presence": { "enabled": false },
   "aiProcessing": { "enabled": true, "model": { "providerID": "", "modelID": "" } },
   "whatsapp": { "enabled": true, "selfChat": true },
   "discord": { "enabled": false, "target": "dm", "dmUserID": "" },

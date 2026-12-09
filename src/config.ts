@@ -1,5 +1,22 @@
 import { readFile, rename, writeFile } from "node:fs/promises"
 import { z } from "zod"
+import { CATEGORIES } from "./envelope.js"
+
+/** Valid presence settings; also the fail-closed fallback when config.json carries a bad shape. */
+const presenceSchema = z.object({
+  /** Off by default: no suppression unless asked for. */
+  enabled: z.boolean().default(false),
+  /** OS idle below this many seconds means the operator is at the desk. */
+  idleSeconds: z.number().int().positive().default(300),
+  /** A relay command or answered prompt within this many seconds also counts as at the desk. */
+  tuiSeconds: z.number().int().positive().default(120),
+  /** Categories that always send, even at the desk. */
+  punchThrough: z.array(z.enum(CATEGORIES)).default(["errors", "permissions", "questions"]),
+  /** Phone Link proximity: shape reserved, not wired (no reliable zero-dependency probe). */
+  phoneLink: z.object({ enabled: z.boolean().default(false) }).default({}),
+})
+
+const SAFE_PRESENCE = presenceSchema.parse({})
 
 export const configSchema = z.object({
   enabled: z.boolean().default(true),
@@ -31,6 +48,7 @@ export const configSchema = z.object({
         .default({}),
     })
     .default({}),
+  presence: presenceSchema.default(SAFE_PRESENCE).catch(SAFE_PRESENCE),
   aiProcessing: z.object({
     enabled: z.boolean().default(true),
     model: z.object({ providerID: z.string(), modelID: z.string() }),

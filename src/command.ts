@@ -1,6 +1,7 @@
 import type { CommandDefinition } from "@opencode/plugin/promise/command"
 import type { ModelRef } from "./ai.js"
 import type { TransportStatus } from "./envelope.js"
+import type { HeldReader } from "./held.js"
 import type { CorrelationStore } from "./interactions/correlation.js"
 import { relayCommand, type GroupResult, type PairingDeps, type SessionInfo } from "./interactions/inbound.js"
 import type { FormApi } from "./pairing.js"
@@ -36,6 +37,10 @@ export interface CommandDeps {
   image?: (input: { path: string; caption?: string }) => Promise<string>
   /** `/relay inspect`: recent turns of any session (`ctx.session.context`). */
   inspect?: (input: { sessionID: string }) => Promise<string>
+  /** Held outputs for `/relay missed`. */
+  held?: HeldReader
+  /** Marks the command as recent user activity, for presence suppression. */
+  activity?: () => void
   /** Where the answer goes: the invoking session. */
   reply: (message: RelayReply) => Promise<void>
 }

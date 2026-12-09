@@ -20,6 +20,15 @@
       "maxWaitSeconds": 600
     }
   },
+  "presence": {
+    "enabled": false,
+    "idleSeconds": 300,
+    "tuiSeconds": 120,
+    "punchThrough": ["errors", "permissions", "questions"],
+    "phoneLink": {
+      "enabled": false
+    }
+  },
   "aiProcessing": {
     "enabled": true,
     "model": {

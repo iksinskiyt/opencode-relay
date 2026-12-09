@@ -6,6 +6,7 @@ import type { DedupeStore, ContentGuard } from "./dedupe.js"
 import { discordToken } from "./env.js"
 import type { Category, Envelope, InboundMessage, Provider, TransportStatus } from "./envelope.js"
 import { withFinalNewline } from "./envelope.js"
+import type { HeldReader } from "./held.js"
 import {
   handleInbound,
   type Decision,
@@ -64,6 +65,10 @@ export interface ProviderDeps {
   sendImage?: (input: { path: string; caption?: string }) => Promise<string>
   /** `/relay inspect`: recent turns of one session (`ctx.session.context`). */
   inspect?: (input: { sessionID: string }) => Promise<string>
+  /** Held outputs for `/relay missed`. */
+  held?: HeldReader
+  /** Marks a handled chat message as recent activity, for presence suppression. */
+  activity?: () => void
 }
 
 const digitsOf = (value: string): string => value.replace(/\D/g, "")
@@ -184,6 +189,8 @@ export async function createTransports(
           ...(groupWhatsApp === undefined ? {} : { group: groupWhatsApp }),
           ...(deps.sendImage === undefined ? {} : { image: deps.sendImage }),
           ...(deps.inspect === undefined ? {} : { inspect: deps.inspect }),
+          ...(deps.held === undefined ? {} : { held: deps.held }),
+          ...(deps.activity === undefined ? {} : { activity: deps.activity }),
         })
 
   const candidates: Candidate[] = []

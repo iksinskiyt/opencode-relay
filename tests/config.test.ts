@@ -12,6 +12,21 @@ describe("config example", () => {
     // would be stripped, so either drift from the schema fails this comparison
     expect(configSchema.parse(example)).toEqual(example)
   })
+
+  it("fails closed to presence defaults when the shape is invalid", () => {
+    const parsed = configSchema.parse({
+      ...example,
+      presence: { enabled: true, idleSeconds: -1, punchThrough: ["notACategory"] },
+    })
+
+    expect(parsed.presence).toEqual({
+      enabled: false,
+      idleSeconds: 300,
+      tuiSeconds: 120,
+      punchThrough: ["errors", "permissions", "questions"],
+      phoneLink: { enabled: false },
+    })
+  })
 })
 
 describe("updateConfig", () => {

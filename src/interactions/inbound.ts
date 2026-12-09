@@ -6,6 +6,7 @@ import type { DedupeStore } from "../dedupe.js"
 import { modelSettings, setModel, type ModelRef } from "../ai.js"
 import { clearDiscordTarget, disableWhatsapp } from "../config.js"
 import { CATEGORIES, type Category, type InboundMessage, type TransportStatus } from "../envelope.js"
+import type { HeldReader } from "../held.js"
 import {
   createPairForm,
   discordInvite,
@@ -26,7 +27,7 @@ import type { CorrelationStore, PendingInteraction } from "./correlation.js"
 export type { PairingDeps }
 
 const USAGE =
-  "commands: /relay status | /relay sessions | /relay select <number|sessionID> | /relay inspect <number|sessionID> | /relay notifications [category on|off] [mode immediate|batch|final_only] [preset all|important|completion] | /relay model [providerID modelID] | /relay pair [whatsapp|discord] | /relay unpair [whatsapp|discord] | /relay invite [discord] | /relay group | /relay send <path> [caption] | /relay help"
+  "commands: /relay status | /relay sessions | /relay select <number|sessionID> | /relay inspect <number|sessionID> | /relay notifications [category on|off] [mode immediate|batch|final_only] [preset all|important|completion] | /relay model [providerID modelID] | /relay pair [whatsapp|discord] | /relay unpair [whatsapp|discord] | /relay invite [discord] | /relay group | /relay send <path> [caption] | /relay missed [n] | /relay help"
 
 /** Models listed by `/relay model` before it stops, so the answer stays one readable message. */
 const MODEL_LINES = 25
@@ -96,6 +97,10 @@ export interface RelayCommandDeps {
   image?: (input: { path: string; caption?: string }) => Promise<string>
   /** `/relay inspect`: one session's recent turns (`ctx.session.context`). */
   inspect?: (input: { sessionID: string }) => Promise<string>
+  /** Held outputs for `/relay missed`; absent when the caller has no buffer. */
+  held?: HeldReader
+  /** Marks a handled command or chat message as recent user activity, for presence suppression. */
+  activity?: () => void
 }
 
 /**
@@ -135,6 +140,8 @@ export async function handleInbound(message: InboundMessage, deps: InboundDeps):
 }
 
 async function handleInboundOnce(message: InboundMessage, deps: InboundDeps): Promise<string | undefined> {
+  // any handled chat message is a recent interaction: presence suppression backs off while it lasts
+  deps.activity?.()
   const text = message.text.trim()
   const answer = (body: string, sessionID?: string): Promise<string> => withIdentity(body, sessionID, deps)
   if (text.startsWith("/relay")) {
@@ -304,6 +311,8 @@ function label(session: SessionInfo): string {
 
 /** The `/relay` subcommands. Shared by transport inbound and the chat command, so both stay in step. */
 export async function relayCommand(text: string, deps: RelayCommandDeps, sessionID?: string): Promise<string> {
+  // a command from either chat path means the operator is engaged right now
+  deps.activity?.()
   const words = text.trim().split(/\s+/)
   // a chat command arrives with its arguments only; inbound arrives as "/relay ..."
   const [, name, ...args] = words[0] === "/relay" ? words : ["", ...words]
@@ -375,6 +384,8 @@ export async function relayCommand(text: string, deps: RelayCommandDeps, session
       return group(deps)
     case "send":
       return sendImage(args, deps)
+    case "missed":
+      return missed(args, deps)
     default:
       return USAGE
   }
@@ -509,6 +520,32 @@ async function sendImage(args: readonly string[], deps: RelayCommandDeps): Promi
 }
 
 /**
+ * `/relay missed [n]`: the newest suppressed notifications, newest first. Listing never deletes;
+ * an item ages out of the buffer after a week.
+ */
+async function missed(args: readonly string[], deps: RelayCommandDeps): Promise<string> {
+  if (deps.held === undefined) return "missed outputs are unavailable in this host"
+  const arg = args[0]
+  const requested = arg !== undefined && /^\d+$/.test(arg) ? Number(arg) : 5
+  // the buffer is bounded per session; cap the answer so a wide listing stays readable
+  const items = await deps.held.list(Math.min(Math.max(1, requested), 50))
+  if (items.length === 0) return "no held outputs: nothing was suppressed while you were at the desk"
+  const lines = [`held outputs (newest first): ${items.length}`, "listing keeps them; each drops after 7 days"]
+  for (const [index, item] of items.entries()) {
+    const session = item.sessionID === undefined || item.sessionID === "" ? "no session" : item.sessionID
+    lines.push(`${index + 1}. ${item.category} · ${session} · ${new Date(item.at).toISOString().slice(0, 16).replace("T", " ")}`)
+    const preview = item.text
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line !== "")
+      .slice(0, 2)
+      .join("\n   ")
+    if (preview !== "") lines.push(`   ${preview}`)
+  }
+  return lines.join("\n")
+}
+
+/**
  * `/relay inspect <number|sessionID>`: a session's own recent turns. `orchestratorOnly` keeps a
  * subagent's events off the chat, so this is how its work becomes visible — on request only.
  */
@@ -559,6 +596,7 @@ async function help(deps: RelayCommandDeps): Promise<string> {
     "/relay invite [discord] — bot install URL for a server (needed when Discord refuses the DM, 50278)",
     "/relay group - create or reuse the WhatsApp group notifications go to",
     "/relay send <path> [caption] - send an image file to the link",
+    "/relay missed [n] — recent notifications held while you were at the desk (default 5)",
     "/relay help - this list",
     `current: provider ${deps.provider}, preset ${prefs.preset}, mode ${prefs.mode}, model ${model}`,
   ].join("\n")

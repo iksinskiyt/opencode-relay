@@ -99,6 +99,7 @@ describe("discord gateway protocol", () => {
       "invite",
       "group",
       "send",
+      "missed",
       "help",
     ])
     created.stop()
@@ -280,6 +281,14 @@ describe("slash command payloads", () => {
         data: { name: "notifications", options: [option("change", "questions on")] },
       }),
     ).toBe("/relay notifications questions on")
+    expect(
+      interactionText({
+        id: "i",
+        type: 2,
+        token: "t",
+        data: { name: "missed", options: [option("count", "3")] },
+      }),
+    ).toBe("/relay missed 3")
     expect(interactionText({ id: "i", type: 2, token: "t", data: { name: "nope" } })).toBeUndefined()
   })
 
@@ -383,6 +392,7 @@ describe("slash command payloads", () => {
     expect(of("pair", "provider")?.choices?.map((entry) => entry.value)).toEqual(["whatsapp", "discord"])
     expect(of("unpair", "provider")?.choices?.map((entry) => entry.value)).toEqual(["whatsapp", "discord"])
     expect(of("select", "session")?.required).toBe(true)
+    expect(of("missed", "count")?.required).toBe(false)
   })
 
   it("falls back to the application endpoint when the app id is unknown", async () => {
