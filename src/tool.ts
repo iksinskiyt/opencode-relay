@@ -1,5 +1,6 @@
 import { isAbsolute, resolve } from "node:path"
 import type { Info } from "@opencode/plugin/promise/tool"
+import { COMMAND_DEADLINE_MS, withDeadline } from "./timeout.js"
 
 /** Plain JSON Schema is one of the accepted `Tool.ValueSchema` forms: no schema library needed. */
 const INPUT = {
@@ -87,7 +88,7 @@ export function createRelayTool(deps: RelayToolDeps): Info {
       // tolerate "relay status" and "/relay status": the words after "relay" reach the dispatcher
       const words = typeof command === "string" ? command.trim().replace(/^\/?relay\b/i, "").trim() : ""
       try {
-        return text(await deps.command(words, String(context.sessionID)))
+        return text(await withDeadline(deps.command(words, String(context.sessionID)), "relay command", COMMAND_DEADLINE_MS))
       } catch (error) {
         return text(`relay: ${(error as Error).message}`)
       }

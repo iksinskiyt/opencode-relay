@@ -5,6 +5,7 @@ import type { HeldReader } from "./held.js"
 import type { CorrelationStore } from "./interactions/correlation.js"
 import { relayCommand, type GroupResult, type PairingDeps, type SessionInfo } from "./interactions/inbound.js"
 import type { FormApi } from "./pairing.js"
+import { COMMAND_DEADLINE_MS, withDeadline } from "./timeout.js"
 
 export interface CommandDeps {
   /** config.json, for /relay notifications and status. */
@@ -60,7 +61,7 @@ export function createCommand(deps: CommandDeps): CommandDefinition {
     execute: async (input) => {
       let text: string
       try {
-        text = await relayCommand(input.prompt.text, deps, String(input.sessionID))
+        text = await withDeadline(relayCommand(input.prompt.text, deps, String(input.sessionID)), "relay command", COMMAND_DEADLINE_MS)
       } catch (error) {
         text = `relay: ${(error as Error).message}`
       }

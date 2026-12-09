@@ -10,6 +10,7 @@ import {
   questionAnswer,
   RateLimitedError,
   registerCommands,
+  type DiscordInteraction,
   type GatewaySocket,
 } from "../src/providers/discord-gateway.js"
 import { flush, sockets } from "./fake-socket.js"
@@ -441,5 +442,29 @@ describe("slash command payloads", () => {
       | undefined
     expect(error).toBeInstanceOf(RateLimitedError)
     expect(error?.delayMs).toBe(120_000)
+  })
+})
+
+describe("interaction answers", () => {
+  it("names a rejected answer edit and still posts it as a followup", async () => {
+    const calls: Array<{ url: string; init: RequestInit }> = []
+    const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
+      calls.push({ url: String(url), init: init ?? {} })
+      // the deferred @original is gone: the PATCH 404s, a followup POST still delivers the text
+      return init?.method === "PATCH"
+        ? new Response("unknown interaction", { status: 404 })
+        : new Response(null, { status: 204 })
+    }) as typeof fetch
+    const { created, lines } = gateway(sockets().factory, { fetchImpl })
+
+    await created.answer({ id: "i1", token: "itok" } as DiscordInteraction, ["hello"], true)
+
+    expect(calls.map((call) => call.init.method)).toEqual(["PATCH", "POST"])
+    expect(calls[1]?.url).toBe("https://discord.com/api/v10/webhooks/@me/itok")
+    expect(JSON.parse(String(calls[1]?.init.body))).toEqual({ content: "hello", flags: 64 })
+    // a swallowed failure used to leave the client spinning with nothing in the log
+    expect(lines.join("")).toContain("discord interaction answer rejected")
+    expect(lines.join("")).toContain("404")
+    expect(lines.join("")).not.toContain("itok")
   })
 })

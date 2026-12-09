@@ -1,6 +1,9 @@
 /** One network call on the relay loop may not hold it longer than this. */
 export const NETWORK_TIMEOUT_MS = 10_000
 
+/** A handler that never answers would leave the command spinning: past this it answers anyway. */
+export const COMMAND_DEADLINE_MS = 60_000
+
 /**
  * A deadline for work that has no signal of its own (Baileys socket calls). The loser of the race
  * keeps running, so the only cleanup needed is its timer.

@@ -23,6 +23,7 @@ import { gatewayState } from "./providers/discord.js"
 import { closeHint } from "./providers/discord-gateway.js"
 import { createTransports, type Delivered, type Relay, relayGroup } from "./router.js"
 import { createRelayTool, createTool } from "./tool.js"
+import { withDeadline } from "./timeout.js"
 
 /**
  * Housekeeping cadence: retries, expired prompts and the Discord inbound fallback poll. While the
@@ -175,7 +176,7 @@ export default Plugin.define({
       // shortcut: CommandDefinition.execute returns void, so the answer arrives as a session
       // message; switch to a returned content channel when the plugin API grows one
       reply: async (message) => {
-        await ctx.session.synthetic({ ...message, resume: false })
+        await withDeadline(ctx.session.synthetic({ ...message, resume: false }), "session reply")
       },
     }
 

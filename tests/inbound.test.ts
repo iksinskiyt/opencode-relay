@@ -2,7 +2,7 @@ import { copyFile, mkdtemp, readFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { CommandInvocation } from "@opencode/plugin/promise/command"
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import { createCommand } from "../src/command.js"
 import { createDedupeStore } from "../src/dedupe.js"
 import type { InboundMessage } from "../src/envelope.js"
@@ -98,6 +98,16 @@ const fetchRecorder = (responses: Array<Response>) => {
     return responses.shift() ?? new Response(null, { status: 204 })
   }) as typeof fetch
   return { calls, fetchImpl }
+}
+
+/**
+ * Only setTimeout is faked: the handler may do real file reads first, so the clock is advanced only
+ * once it has reached its deadline (a fake clock sees nothing registered after it).
+ */
+const advanceToDeadline = async (ms: number): Promise<void> => {
+  const until = Date.now() + 2_000
+  while (vi.getTimerCount() === 0 && Date.now() < until) await new Promise((resolve) => setImmediate(resolve))
+  await vi.advanceTimersByTimeAsync(ms)
 }
 
 /** Stands in for `ctx.permission.reply`. */
@@ -590,6 +600,21 @@ describe("handleInbound", () => {
     expect(calls).toHaveLength(0)
   })
 
+  it("answers a session list that never resolves instead of hanging", async () => {
+    const { forms } = formRecorder()
+    // no selected session, so the identity line needs no second host call: one deadline, one answer
+    const d = { ...(await deps(forms)), sessions: () => new Promise<never>(() => {}) }
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+    try {
+      const pending = handleInbound(message("/relay sessions"), d)
+      await advanceToDeadline(10_000)
+      expect(await pending).toContain("relay: session list timed out after 10000ms")
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it("answers /relay help with every subcommand and the current values", async () => {
     const { forms } = formRecorder()
     const d = await deps(forms)
@@ -638,6 +663,21 @@ describe("handleInbound", () => {
     expect(await handleInbound(message("/relay invite"), rejected)).toContain("rejected (401)")
 
     expect(await handleInbound(message("/relay invite whatsapp"), missing)).toContain("usage: /relay invite [discord]")
+  })
+
+  it("gives up on a Discord invite lookup that never answers", async () => {
+    const { forms } = formRecorder()
+    const hang = (async () => new Promise<Response>(() => {})) as typeof fetch
+    const d = { ...(await deps(forms, undefined, hang)), pairing: { env: { DISCORD_BOT_TOKEN: "tok" } } }
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+    try {
+      const pending = handleInbound(message("/relay invite discord"), d)
+      await advanceToDeadline(10_000)
+      expect(await pending).toContain("timed out after 10000ms")
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it("answers a failing command on the transport path instead of going silent", async () => {

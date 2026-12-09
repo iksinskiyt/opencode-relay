@@ -4,7 +4,7 @@ import type { Logger } from "pino"
 import type { Destination, Envelope, InboundMessage, Provider, QuestionDetails } from "../envelope.js"
 import type { DedupeStore } from "../dedupe.js"
 import { DISCORD_MAX_IMAGE_BYTES, loadImage, type LoadedImage } from "../image.js"
-import { boundedFetch, withDeadline } from "../timeout.js"
+import { boundedFetch, COMMAND_DEADLINE_MS, withDeadline } from "../timeout.js"
 import {
   componentText,
   createDiscordGateway,
@@ -37,8 +37,7 @@ const EPHEMERAL = 64
 const DEFERRED = 5
 /** Discord's client gives up on the initial response after 3s: the ack has to land inside it. */
 const ACK_DEADLINE_MS = 2_500
-/** A handler that never answers would leave the deferred reply spinning forever. */
-const COMMAND_DEADLINE_MS = 60_000
+
 
 /** The fields of a Discord message this relay reads. */
 export interface DiscordMessage {
@@ -467,7 +466,14 @@ export function discordProvider({
   const interact = async (interaction: DiscordInteraction): Promise<void> => {
     const started = Date.now()
     const senderID = interactionUserID(interaction)
-    if (senderID === undefined || gateway === undefined) return
+    if (senderID === undefined || gateway === undefined) {
+      // silent toward Discord on purpose: an unaddressed interaction must not be acknowledged
+      log.debug(
+        { interactionID: interaction.id, hasSender: senderID !== undefined, hasGateway: gateway !== undefined },
+        "discord interaction dropped before the ack: no sender or no gateway",
+      )
+      return
+    }
     // same gate as messages: an unlisted user cannot command, answer or prompt
     if (allowSender?.(senderID) === false) {
       log.warn({ senderID, interactionID: interaction.id }, "discord interaction rejected: sender is not paired")
@@ -498,7 +504,14 @@ export function discordProvider({
           }),
         )
         // a host call that never resolves must not leave the answer unsent
-        reply = (await withDeadline(work, "discord command", deadlineMs)) ?? "done"
+        const handled = await withDeadline(work, "discord command", deadlineMs)
+        // undefined means the cross-host claim lost: the winning host owns @original, so a PATCH
+        // here would overwrite its answer with our own
+        if (handled === undefined) {
+          log.debug({ interactionID: interaction.id }, "discord interaction answered by another host")
+          return
+        }
+        reply = handled
       } catch (error) {
         reply = `relay: ${(error as Error).message}`
       }

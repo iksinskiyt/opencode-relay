@@ -407,29 +407,49 @@ async function answerInteraction(
   chunks: readonly string[],
   fetchImpl: typeof fetch,
   deferred: boolean,
+  log: Logger,
 ): Promise<void> {
   const base = `${API}/webhooks/${appID ?? "@me"}/${interaction.token}`
   const headers = { "content-type": "application/json" }
   const [first, ...rest] = chunks
+  // A failed delivery used to disappear (and left the client spinning): name it, minus the token.
+  const deliver = async (stage: string, request: () => Promise<Response>): Promise<boolean> => {
+    try {
+      const response = await request()
+      if (response.ok) return true
+      log.warn({ status: response.status, interactionID: interaction.id, stage }, "discord interaction answer rejected")
+    } catch (error) {
+      log.warn({ err: errText(error), interactionID: interaction.id, stage }, "discord interaction answer failed")
+    }
+    return false
+  }
   if (!deferred) {
-    await fetchImpl(`${API}/interactions/${interaction.id}/${interaction.token}/callback`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ type: 4, data: { content: first ?? "", flags: EPHEMERAL } }),
-    }).catch(() => undefined)
+    await deliver("callback", () =>
+      fetchImpl(`${API}/interactions/${interaction.id}/${interaction.token}/callback`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ type: 4, data: { content: first ?? "", flags: EPHEMERAL } }),
+      }),
+    )
   } else if (first !== undefined) {
-    await fetchImpl(`${base}/messages/@original`, {
-      method: "PATCH",
-      headers,
-      body: JSON.stringify({ content: first, flags: EPHEMERAL }),
-    }).catch(() => undefined)
+    const edited = await deliver("@original", () =>
+      fetchImpl(`${base}/messages/@original`, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ content: first, flags: EPHEMERAL }),
+      }),
+    )
+    // one followup fallback: a PATCH can fail on a deferral that landed late, and a POST still answers
+    if (!edited) {
+      await deliver("followup", () =>
+        fetchImpl(base, { method: "POST", headers, body: JSON.stringify({ content: first, flags: EPHEMERAL }) }),
+      )
+    }
   }
   for (const chunk of rest) {
-    await fetchImpl(base, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ content: chunk, flags: EPHEMERAL }),
-    }).catch(() => undefined)
+    await deliver("followup", () =>
+      fetchImpl(base, { method: "POST", headers, body: JSON.stringify({ content: chunk, flags: EPHEMERAL }) }),
+    )
   }
 }
 
@@ -715,7 +735,7 @@ export function createDiscordGateway({
       return appID
     },
     async answer(interaction, chunks, deferred = true) {
-      await answerInteraction(interaction, appID, chunks, fetchImpl, deferred)
+      await answerInteraction(interaction, appID, chunks, fetchImpl, deferred, log)
     },
   }
 }

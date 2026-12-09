@@ -22,6 +22,7 @@ import { identity } from "../notify.js"
 import { getPreferences, setCategory, setMode, setPreset } from "../preferences.js"
 import { DISCORD_STATE_FILE } from "../providers/discord.js"
 import { loadListing, loadSelected, loadSelection, saveListing, saveSelected } from "../selection.js"
+import { withDeadline } from "../timeout.js"
 import type { CorrelationStore, PendingInteraction } from "./correlation.js"
 
 export type { PairingDeps }
@@ -222,7 +223,7 @@ async function titleOf(sessionID: string | undefined, deps: InboundDeps): Promis
   if (sessionID === undefined || sessionID === "") return undefined
   if (deps.sessions === undefined) return sessionID
   try {
-    const title = (await deps.sessions()).find((session) => session.id === sessionID)?.title
+    const title = (await withDeadline(deps.sessions(), "session list")).find((session) => session.id === sessionID)?.title
     // an untitled session is still named by its id: "which session?" must always have an answer
     return title === undefined || title === "" ? sessionID : title
   } catch {
@@ -285,7 +286,7 @@ async function selectedSession(deps: RelayCommandDeps): Promise<string | undefin
 async function activeSessions(deps: InboundDeps): Promise<SessionInfo[]> {
   if (deps.sessions === undefined) return []
   try {
-    return await deps.sessions()
+    return await withDeadline(deps.sessions(), "session list")
   } catch {
     return []
   }
@@ -566,7 +567,7 @@ async function inspect(args: readonly string[], deps: RelayCommandDeps): Promise
   const title = sessions.find((session) => session.id === id)?.title
   const name = title === undefined || title === "" ? id : `${id} — ${title}`
   try {
-    return `🔎 ${name}\n${await read({ sessionID: id })}`
+    return `🔎 ${name}\n${await withDeadline(read({ sessionID: id }), "session context")}`
   } catch (error) {
     return `🔎 ${name}\ninspect failed: ${(error as Error).message}`
   }
@@ -631,13 +632,13 @@ async function notifications(args: string[], deps: RelayCommandDeps): Promise<st
 }
 
 async function listSessions(deps: RelayCommandDeps): Promise<SessionInfo[]> {
-  return deps.sessions === undefined ? [] : deps.sessions()
+  return deps.sessions === undefined ? [] : withDeadline(deps.sessions(), "session list")
 }
 
 async function listModels(deps: RelayCommandDeps): Promise<ModelRef[]> {
   if (deps.models === undefined) return []
   try {
-    return await deps.models()
+    return await withDeadline(deps.models(), "model list")
   } catch {
     return []
   }

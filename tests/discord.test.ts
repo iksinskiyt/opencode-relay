@@ -836,7 +836,7 @@ describe("discordProvider gateway", () => {
       ...(overrides.allowSender === undefined ? {} : { allowSender: overrides.allowSender }),
       onInbound: (message) => {
         inbound.push(message)
-        return overrides.onInbound?.(message) ?? "answered"
+        return overrides.onInbound === undefined ? "answered" : overrides.onInbound(message)
       },
     })
     return {
@@ -1065,6 +1065,22 @@ describe("discordProvider gateway", () => {
     const edit = test.edits()[0]
     expect(edit?.url).toContain("/webhooks/app1/itok/messages/@original")
     expect(String(JSON.parse(String(edit?.init.body)).content)).toContain("timed out after 20ms")
+    await test.provider.stop?.()
+  })
+
+  it("stays silent when another host already claimed the interaction", async () => {
+    // handleInbound returns undefined for the losing host: it must not overwrite the winner's answer
+    const test = harness({ onInbound: () => undefined })
+    await test.provider.start?.()
+    test.socket.last().open("app1")
+    await flush()
+
+    test.socket.last().emit({ op: 0, s: 2, t: "INTERACTION_CREATE", d: command("status") })
+    await flush()
+
+    // the deferred ack still happens, but @original is left to the host that claimed the interaction
+    expect(test.callbacks()).toHaveLength(1)
+    expect(test.edits()).toEqual([])
     await test.provider.stop?.()
   })
 

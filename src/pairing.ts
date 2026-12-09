@@ -7,6 +7,7 @@ import { discordToken } from "./env.js"
 import type { CorrelationStore } from "./interactions/correlation.js"
 import { LINKED_TEXT, linkDiscord, gatewayState } from "./providers/discord.js"
 import { closeHint } from "./providers/discord-gateway.js"
+import { boundedFetch } from "./timeout.js"
 import type { PairingSocket } from "./providers/whatsapp.js"
 
 const PROVIDER_KEY = "provider"
@@ -204,7 +205,8 @@ export async function discordInvite(deps: PairTextDeps & { fetchImpl?: typeof fe
   }
   try {
     // the bot user's own id is the client_id the install URL takes; the token authenticates only
-    const response = await (deps.fetchImpl ?? fetch)(`${DISCORD_API}/users/@me`, {
+    // bounded: a Discord call that hangs must fail the invite, not freeze the command
+    const response = await boundedFetch(deps.fetchImpl ?? fetch)(`${DISCORD_API}/users/@me`, {
       headers: { authorization: `Bot ${token}` },
     })
     if (!response.ok) return `discord: invite unavailable - the bot token was rejected (${response.status})`
