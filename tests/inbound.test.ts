@@ -469,17 +469,31 @@ describe("handleInbound", () => {
     expect(await loadSelection(path)).toEqual({ sessionID: "ses_2", source: "auto" })
   })
 
-  it("falls back to the ordinary target when the quoted notification's session is gone", async () => {
+  it("refuses a quoted reply to a notification whose session is no longer active", async () => {
     const { forms } = formRecorder()
     const host = recorder3()
     const d = { ...(await deps(forms)), prompt: host.prompt }
     d.sessions = async () => [{ id: "ses_1", title: "first" }]
     await d.store.recordNotification("whatsapp", "wam-2", "ses_gone")
 
-    const reply = await handleInbound(message("run the tests", "wam-2"), d)
+    const reply = (await handleInbound(message("run the tests", "wam-2"), d)) ?? ""
 
-    expect(host.calls).toEqual([{ sessionID: "ses_1", text: "run the tests" }])
-    expect(reply).toContain("sent to 'first'")
+    // never swapped for a live session: an answer for a dead agent must not wake another one
+    expect(host.calls).toEqual([])
+    expect(reply).toContain("nothing sent")
+    expect(reply).toContain("ses_gone")
+  })
+
+  it("refuses a quoted reply when the quoted message has no record at all", async () => {
+    const { forms } = formRecorder()
+    const host = recorder3()
+    const d = { ...(await deps(forms)), prompt: host.prompt }
+    d.selected.sessionID = "ses_2"
+
+    const reply = (await handleInbound(message("run the tests", "wam-unknown"), d)) ?? ""
+
+    expect(host.calls).toEqual([])
+    expect(reply).toContain("no record for the quoted message")
   })
 
   it("sends to the selected session even when several are active", async () => {
@@ -935,6 +949,21 @@ describe("cross-host inbound claim", () => {
     ])
 
     expect([...first.calls, ...second.calls]).toEqual([{ sessionID: "ses_1", text: "hello" }])
+  })
+
+  it("follows a quoted notification recorded by the other host", async () => {
+    const { hostA, hostB, path } = await twoHosts()
+    const { forms } = formRecorder()
+    const host = recorder3()
+    const base = await deps(forms, path)
+    // the host that delivered the message wrote the record; the quote is read by the other one
+    await hostA.store.recordNotification("whatsapp", "wam-peer", "ses_2")
+
+    const message1 = { ...message("run the tests", "wam-peer"), id: "m-peer" }
+    const reply = (await handleInbound(message1, { ...base, ...hostB, prompt: host.prompt })) ?? ""
+
+    expect(host.calls).toEqual([{ sessionID: "ses_2", text: "run the tests" }])
+    expect(reply).toContain("sent to")
   })
 
   it("answers one permission click once when two hosts share the data dir", async () => {

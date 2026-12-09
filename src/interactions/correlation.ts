@@ -161,6 +161,19 @@ export async function createCorrelationStore(
     }
   }
 
+  /**
+   * Notifications recorded by another host sharing this auth-state: the host that polls must not
+   * call a quoted reply unresolved just because the host that delivered the message wrote the record.
+   */
+  const refreshNotifications = (): void => {
+    try {
+      const peers = JSON.parse(readFileSync(notificationFile, "utf8")) as NotificationRecord[]
+      for (const peer of peers) if (!notifications.has(peer.messageID)) notifications.set(peer.messageID, peer)
+    } catch {
+      // missing or corrupt peer state: this host's own snapshot still answers
+    }
+  }
+
   /** Same serialised tmp+rename pattern as prompts, in its own file so old state loads unchanged. */
   const saveNotifications = (): Promise<void> => {
     notificationQueue = notificationQueue.then(
@@ -346,6 +359,7 @@ export async function createCorrelationStore(
     },
 
     getNotification(messageID) {
+      refreshNotifications()
       const record = notifications.get(messageID)
       if (record === undefined) return undefined
       return record.expiresAt > now() ? record : undefined

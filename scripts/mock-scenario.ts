@@ -260,6 +260,27 @@ await run("two hosts on one auth-state forward and answer each inbound message o
   await handleInbound(callback("once", "m-3", "relay-per_3"), { ...base, ...a, selected: {}, replyPermission: answer })
   await handleInbound(callback("reject", "m-4", "relay-per_4"), { ...base, ...b, selected: {}, replyPermission: answer })
   check("distinct answers both processed", distinct.join(",") === "per_3,per_4", JSON.stringify(distinct))
+
+  // the host that delivered the notification wrote the record; the quote is read by the other host
+  await a.store.recordNotification("whatsapp", "wam-quoted", "ses_2")
+  const quotedTo: string[] = []
+  const quoted = {
+    ...base,
+    sessions: async () => [
+      { id: "ses_1", title: "fixer" },
+      { id: "ses_2", title: "tester" },
+    ],
+    selected: { sessionID: "ses_1" },
+  }
+  const prompt = async (input: { sessionID: string }) => {
+    quotedTo.push(input.sessionID)
+  }
+  await handleInbound(callback("run the tests", "m-quoted", "wam-quoted"), { ...quoted, ...b, prompt })
+  check("quoted reply follows the delivering host's record", quotedTo.join(",") === "ses_2", JSON.stringify(quotedTo))
+
+  const forwarded = quotedTo.length
+  const refused = await handleInbound(callback("run the tests", "m-unknown", "wam-missing"), { ...quoted, ...b, prompt })
+  check("a quote with no record is refused, never forwarded", quotedTo.length === forwarded, String(refused))
 })
 
 await run("permission buttons answer truthfully", async () => {

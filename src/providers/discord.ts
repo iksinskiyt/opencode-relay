@@ -555,6 +555,8 @@ export function discordProvider({
           throw new Error(`discord send failed: ${await failure(response)}`)
         }
         const created = (await response.json().catch(() => ({}))) as { id?: string }
+        // shortcut: correlation records only the first chunk, so a reply quoting chunk 2+ cannot
+        // resolve its session (it is refused, not misdelivered); return every id when a caller needs it
         firstID ??= created.id
       }
       return firstID

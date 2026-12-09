@@ -8,6 +8,7 @@ import { createDedupeStore } from "../src/dedupe.js"
 import type { Envelope } from "../src/envelope.js"
 import { createTransports, inboundAllowed, relayGroup } from "../src/router.js"
 import { reconnectDelayMs, splitMessage, toWhatsAppMarkdown, openPairingSocket, WhatsAppProvider } from "../src/providers/whatsapp.js"
+import { whatsAppState, whatsappCloseHint } from "../src/providers/whatsapp-state.js"
 
 interface FakeSocket {
   ev: { on: (event: string, handler: (payload: never) => void) => void }
@@ -318,6 +319,50 @@ describe("WhatsAppProvider", () => {
 
     expect(mock.sockets).toHaveLength(1)
     await instance.stop()
+  })
+
+  it("keeps reconnecting past the old attempt budget instead of going silent", async () => {
+    const instance = await provider({ baseDelayMs: 1, maxDelayMs: 1 })
+
+    // one long outage must not outlast the relay: the host can stay up for days
+    for (let attempt = 0; attempt < 12; attempt++) {
+      const count = mock.sockets.length
+      mock.sockets[count - 1]?.emit("connection.update", {
+        connection: "close",
+        lastDisconnect: { error: { output: { statusCode: 428 } } },
+      })
+      await vi.waitFor(() => expect(mock.sockets.length).toBe(count + 1), { timeout: 1_000 })
+    }
+
+    expect(mock.sockets).toHaveLength(13)
+    await instance.stop()
+  })
+
+  it("writes the close reason where status and doctor can read it", async () => {
+    const authDir = await mkdtemp(join(tmpdir(), "relay-whatsapp-"))
+    mock.sockets.length = 0
+    const instance = new WhatsAppProvider({ authDir, selfChat: true, log, baseDelayMs: 5, maxDelayMs: 20 })
+    await instance.start()
+
+    first().emit("connection.update", { connection: "open" })
+    await vi.waitFor(async () => expect((await whatsAppState(authDir))?.open).toBe(true), { timeout: 1_000 })
+
+    first().emit("connection.update", {
+      connection: "close",
+      lastDisconnect: { error: { output: { statusCode: 401 }, message: "Intentional Logout" } },
+    })
+    await vi.waitFor(async () => {
+      const state = await whatsAppState(authDir)
+      expect(state?.close).toBe(401)
+      expect(state?.reason).toContain("Intentional Logout")
+    })
+  })
+
+  it("names the operator's next step for the close codes that need one", () => {
+    expect(whatsappCloseHint(401)).toContain("unlinked")
+    expect(whatsappCloseHint(405)).toContain("client version")
+    expect(whatsappCloseHint(515)).toContain("reconnects on its own")
+    expect(whatsappCloseHint(500)).toBeUndefined()
   })
 
   it("logs the device out server-side for /relay unpair", async () => {

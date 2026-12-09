@@ -436,28 +436,33 @@ async function whatsappState(deps: PairTextDeps): Promise<WhatsAppState> {
 }
 
 /**
- * A creds file also exists after a started-but-unfinished link. Baileys writes `me` as soon as the
- * number is known and flips `registered` only when WhatsApp confirms the device, so `me` without
- * `registered` means the phone never finished; treating it as paired is a false positive.
+ * What creds.json proves: nothing, a started pairing, or a device WhatsApp registered. `me.id` alone
+ * is not proof (a pairing code writes it before the phone confirms) and `registered` is only flipped
+ * by the phone-number flow, so a QR link is proven by `account`, which the handshake itself writes.
  */
 export function linkState(dir: string): LinkState {
-  const { id, registered } = credentials(dir)
+  const { id, registered, account } = credentials(dir)
   if (id === undefined) return "none"
-  return registered ? "linked" : "started"
+  return registered || account ? "linked" : "started"
 }
 
-/** `me.id` and `registered` from creds.json; a missing or corrupt file proves nothing. */
-function credentials(dir: string): { id?: string; registered: boolean } {
+/** `me.id`, `registered` and a paired device `account` from creds.json; a missing file proves nothing. */
+function credentials(dir: string): { id?: string; registered: boolean; account: boolean } {
   try {
     // the file is the creds object itself: useMultiFileAuthState writes JSON.stringify(creds)
     const creds = JSON.parse(readFileSync(join(dir, "creds.json"), "utf8")) as {
       me?: { id?: unknown }
       registered?: unknown
+      account?: unknown
     }
     const id = typeof creds.me?.id === "string" && creds.me.id !== "" ? creds.me.id : undefined
-    return { ...(id === undefined ? {} : { id }), registered: creds.registered === true }
+    return {
+      ...(id === undefined ? {} : { id }),
+      registered: creds.registered === true,
+      account: typeof creds.account === "object" && creds.account !== null,
+    }
   } catch {
-    return { registered: false }
+    return { registered: false, account: false }
   }
 }
 

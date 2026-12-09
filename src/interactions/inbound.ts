@@ -154,6 +154,17 @@ async function handleInboundOnce(message: InboundMessage, deps: InboundDeps): Pr
   }
   const pending = quoted ?? deps.store.resolve(deps.provider, message.senderID, message.chatID)
   if (pending === undefined) {
+    // a reply quoting a delivered notification goes to the session that produced it; the quote is
+    // the anchor, so it is resolved before the "recently expired prompt" guess by identity
+    if (message.quotedID !== undefined) {
+      const notification = deps.store.getNotification(message.quotedID)
+      if (notification !== undefined) return forwardPrompt(text, deps, notification.sessionID)
+      // a quote this relay has no record of (older than the store, expired, a later part of a split
+      // message, or another host's send) must never be delivered to a different session
+      return await answer(
+        `⚠️ nothing sent: no record for the quoted message (older than the relay, expired, or a later part of a split message). reply without quoting, or /relay select <sessionID> first`,
+      )
+    }
     const expired = deps.store.lastExpired(deps.provider, message.senderID, message.chatID)
     if (expired !== undefined) {
       const id = expired.formID ?? expired.permissionID ?? expired.messageID
@@ -162,12 +173,6 @@ async function handleInboundOnce(message: InboundMessage, deps: InboundDeps): Pr
         `⌛ ${expired.type} ${id} expired before this reply; ask the agent to raise it again`,
         expired.sessionID,
       )
-    }
-    // a reply quoting a delivered notification goes to the session that produced it, and that
-    // session becomes the target; a dead session falls back inside forwardPrompt
-    if (message.quotedID !== undefined) {
-      const notification = deps.store.getNotification(message.quotedID)
-      if (notification !== undefined) return forwardPrompt(text, deps, notification.sessionID)
     }
     // a button/select click with no live prompt is stale: never forward "once" as a chat prompt
     if (message.component === true) {
@@ -220,18 +225,17 @@ async function titleOf(sessionID: string | undefined, deps: InboundDeps): Promis
 
 /**
  * A plain message with nothing pending is a prompt for a session: the selected one, or the only
- * active one. Anything ambiguous gets a question instead of a guess, and a selection the host no
- * longer lists (archived or gone) is never written into.
+ * active one. Anything ambiguous gets a question instead of a guess. A session named by a quoted
+ * notification is never swapped for another one: if the host no longer lists it as active, nothing
+ * is sent and the refusal says why.
  */
 async function forwardPrompt(text: string, deps: InboundDeps, forcedSessionID?: string): Promise<string | undefined> {
   if (text === "") return undefined
   const send = deps.prompt
   if (send === undefined) return `${identity()}\ncannot forward: the plugin host exposes no session prompt`
   const active = await activeSessions(deps)
-  // a quoted notification names its session; if it is gone, fall back to the ordinary choice
-  let chosen =
-    forcedSessionID === undefined ? undefined : active.find((session) => session.id === forcedSessionID)
-  if (chosen === undefined) {
+  let chosen: SessionInfo | undefined
+  if (forcedSessionID === undefined) {
     const selected = await selectedSession(deps)
     chosen =
       selected === undefined
@@ -239,6 +243,12 @@ async function forwardPrompt(text: string, deps: InboundDeps, forcedSessionID?: 
           ? active[0]
           : undefined
         : active.find((session) => session.id === selected)
+  } else {
+    // the quote names the session: a fallback here would misdeliver an answer to a live agent
+    chosen = active.find((session) => session.id === forcedSessionID)
+    if (chosen === undefined) {
+      return `${identity()}\n⚠️ nothing sent: the quoted message is from ${forcedSessionID}, which the host does not list as active — /relay select <sessionID> first`
+    }
   }
   if (chosen?.id === undefined) return `${identity()}\n${await sessionChoices(active, deps)}`
   const name = chosen.title ?? chosen.id

@@ -8,6 +8,7 @@ import { resolvePaths } from "./paths.js"
 import { getPreferences } from "./preferences.js"
 import { gatewayState } from "./providers/discord.js"
 import { closeHint } from "./providers/discord-gateway.js"
+import { whatsAppState, whatsappCloseHint, type WhatsAppStateRecord } from "./providers/whatsapp-state.js"
 
 /** Same resolution as the plugin: the data dir, not the shell's cwd. Running it may migrate. */
 const paths = resolvePaths(process.cwd())
@@ -19,6 +20,16 @@ if (paths.migrated !== undefined) {
 }
 
 const USAGE = "usage: opencode-relay <status|doctor|pair|config>"
+
+/** One line for the last WhatsApp connection outcome; the transport's logs do not persist. */
+function describeWhatsApp(state: WhatsAppStateRecord): string {
+  const when = state.at.slice(0, 16).replace("T", " ")
+  if (state.close === undefined && state.open === true) return `up since ${when}`
+  const code = state.close === undefined ? "" : `closed ${state.close} `
+  const hint = state.close === undefined ? undefined : whatsappCloseHint(state.close)
+  const reason = state.reason ?? "no reason reported"
+  return `down since ${when}: ${code}${reason}${hint === undefined ? "" : ` — ${hint}`}`
+}
 
 async function status(): Promise<void> {
   let line = `missing (copy examples/config.example.json to ${configPath})`
@@ -43,6 +54,8 @@ async function status(): Promise<void> {
     }`,
   )
   console.log(`pending batches ${existsSync(join(authDir, "batches.json")) ? "present" : "none"}`)
+  const whatsapp = await whatsAppState(whatsappDir)
+  if (whatsapp !== undefined) console.log(`whatsapp socket ${describeWhatsApp(whatsapp)}`)
 }
 
 async function doctor(): Promise<void> {
@@ -94,6 +107,12 @@ async function doctor(): Promise<void> {
         ? `up at ${when} (last READY)`
         : `down since ${when}: closed ${closeHint(gateway.close)}`,
     )
+  }
+
+  // the WhatsApp socket's own last words: a 401 here means the phone unlinked the relay
+  const whatsapp = await whatsAppState(whatsappDir)
+  if (whatsapp !== undefined) {
+    report(whatsapp.open === true && whatsapp.close === undefined, "whatsapp", describeWhatsApp(whatsapp))
   }
 
   if (failed) process.exitCode = 1

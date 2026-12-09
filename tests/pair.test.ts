@@ -4,6 +4,7 @@ import { join } from "node:path"
 import { describe, expect, it, vi } from "vitest"
 import { configSchema } from "../src/config.js"
 import { relayCommand, type PairingDeps, type RelayCommandDeps } from "../src/interactions/inbound.js"
+import { linkState } from "../src/pairing.js"
 
 const example = JSON.parse(await readFile(new URL("../examples/config.example.json", import.meta.url), "utf8"))
 
@@ -150,5 +151,29 @@ describe("/relay pair", () => {
     expect(text).toContain("allowlisted u1 in security.allowlist")
     const saved = JSON.parse(await readFile(deps.configPath, "utf8")) as { security: { allowlist: string[] } }
     expect(saved.security.allowlist).toEqual(["u1"])
+  })
+})
+
+describe("linkState", () => {
+  const creds = async (body: Record<string, unknown>): Promise<string> => {
+    const dir = await mkdtemp(join(tmpdir(), "relay-link-"))
+    await writeFile(join(dir, "creds.json"), JSON.stringify(body), "utf8")
+    return dir
+  }
+  const me = { id: "491234567890@s.whatsapp.net" }
+
+  it("reports nothing without creds", async () => {
+    expect(linkState(await mkdtemp(join(tmpdir(), "relay-link-")))).toBe("none")
+  })
+
+  it("treats a QR link as linked even though Baileys never flips registered", async () => {
+    // requestPairingCode writes me first, so `account` (the pairing handshake) is the proof
+    expect(linkState(await creds({ me, registered: false, account: { details: "x" } }))).toBe("linked")
+  })
+
+  it("keeps a pairing code that never finished at started", async () => {
+    expect(linkState(await creds({ me: { id: "491234567890@s.whatsapp.net", name: "~" }, pairingCode: "PY17P4YM" }))).toBe(
+      "started",
+    )
   })
 })

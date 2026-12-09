@@ -14,6 +14,7 @@ import type { DedupeStore } from "../dedupe.js"
 import type { Destination, Envelope, InboundMessage, Provider } from "../envelope.js"
 import { loadImage, WHATSAPP_MAX_IMAGE_BYTES } from "../image.js"
 import { withDeadline } from "../timeout.js"
+import { recordWhatsAppState, whatsappCloseHint } from "./whatsapp-state.js"
 
 /** WhatsApp rejects a single text message above 64 KiB, counted as UTF-8 bytes. */
 export const WHATSAPP_MAX_BYTES = 65_536
@@ -165,7 +166,6 @@ export interface WhatsAppOptions {
   allowImageUrls?: boolean
   baseDelayMs?: number
   maxDelayMs?: number
-  maxAttempts?: number
 }
 
 /** A socket plus its handlers, as much of WASocket as this adapter touches. */
@@ -488,6 +488,10 @@ export class WhatsAppProvider implements Provider {
       })
     } catch (error) {
       this.options.log.error({ error }, "whatsapp connect failed")
+      void recordWhatsAppState(this.options.authDir, {
+        at: new Date().toISOString(),
+        reason: (error as Error).message,
+      })
       this.scheduleReconnect()
     }
   }
@@ -509,31 +513,36 @@ export class WhatsAppProvider implements Provider {
           .map((jid) => jidNormalizedUser(jid)),
       )
       this.options.log.info("whatsapp connected")
+      void recordWhatsAppState(this.options.authDir, { at: new Date().toISOString(), open: true })
       return
     }
     if (update.connection !== "close") return
 
-    const statusCode = (update.lastDisconnect as { error?: { output?: { statusCode?: number } } } | undefined)?.error
-      ?.output?.statusCode
+    const error = (update.lastDisconnect as { error?: unknown } | undefined)?.error
+    const statusCode = (error as { output?: { statusCode?: number } } | undefined)?.output?.statusCode
     this.sock = undefined
     this.ownJID = undefined
     this.ownJIDs = new Set()
+    // the reason a silent transport has, on disk: the log line for it goes nowhere persistent
+    void recordWhatsAppState(this.options.authDir, {
+      at: new Date().toISOString(),
+      ...(statusCode === undefined ? {} : { close: statusCode }),
+      reason: describeError(error),
+    })
     if (statusCode === DisconnectReason.loggedOut) {
       this.stopped = true
       this.options.log.error("whatsapp logged out: delete auth-state/whatsapp and scan the QR again")
       return
     }
-    this.options.log.warn({ statusCode }, "whatsapp connection closed")
+    const hint = statusCode === undefined ? undefined : whatsappCloseHint(statusCode)
+    this.options.log.warn({ statusCode, hint }, "whatsapp connection closed")
     this.scheduleReconnect()
   }
 
   private scheduleReconnect(): void {
+    // never gives up: the plugin host outlives any outage, so a capped attempt budget would leave
+    // WhatsApp silent until the next restart. Only a logout or stop() ends the loop.
     if (this.stopped) return
-    const maxAttempts = this.options.maxAttempts ?? 10
-    if (this.attempt >= maxAttempts) {
-      this.options.log.error({ attempts: this.attempt }, "whatsapp giving up on reconnecting")
-      return
-    }
     const delayMs = reconnectDelayMs(this.attempt, this.options.baseDelayMs, this.options.maxDelayMs)
     this.attempt++
     this.options.log.warn({ delayMs, attempt: this.attempt }, "whatsapp reconnect scheduled")
